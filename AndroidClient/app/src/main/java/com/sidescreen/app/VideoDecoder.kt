@@ -472,7 +472,7 @@ class VideoDecoder(
                 diagLog(
                     "Output #$outputFrameCount: decoder latency avg=${"%.1f".format(avgMs)}ms " +
                         "max=${"%.1f".format(maxMs)}ms over $latencySamples samples, " +
-                        "input bufs avail=$inBufs, dropped=$droppedFrames",
+                        "input bufs avail=$inBufs, dropped=$droppedFrames, superseded=$supersededDrops",
                 )
                 latencySumNs = 0
                 latencySamples = 0
@@ -498,9 +498,18 @@ class VideoDecoder(
                 return
             }
 
-            codec.releaseOutputBuffer(index, true)
-            trackFrameTiming(System.nanoTime())
-            updateStats()
+            // Latest-wins: park this buffer and render it once every output already
+            // queued on this handler has been seen. A parked buffer that a newer one
+            // superseded is dropped instead of joining the display queue behind it.
+            pendingRender?.let { (oldCodec, oldIndex) ->
+                if (oldCodec === codec) {
+                    oldCodec.releaseOutputBuffer(oldIndex, false)
+                    supersededDrops++
+                }
+            }
+            pendingRender = codec to index
+            val handler = decoderHandler
+            if (handler == null) renderPending.run() else handler.post(renderPending)
         } catch (e: Exception) {
             Log.e(TAG, "releaseOutputBuffer failed", e)
             try {
@@ -509,6 +518,28 @@ class VideoDecoder(
             }
         }
     }
+
+    /** Decoder-thread confined: the newest decoded buffer waiting to be shown. */
+    private var pendingRender: Pair<MediaCodec, Int>? = null
+
+    /** Frames dropped because a newer one was decoded before they were shown. */
+    private var supersededDrops = 0L
+
+    private val renderPending =
+        Runnable {
+            val (codec, index) = pendingRender ?: return@Runnable
+            pendingRender = null
+            if (codec !== decoder) return@Runnable
+            try {
+                // An explicit "now" lets SurfaceFlinger show it at the next vsync and
+                // skip any older frame still queued.
+                codec.releaseOutputBuffer(index, System.nanoTime())
+                trackFrameTiming(System.nanoTime())
+            } catch (e: Exception) {
+                Log.e(TAG, "releaseOutputBuffer failed", e)
+            }
+            updateStats()
+        }
 
     private fun trackFrameTiming(timestamp: Long) {
         frameTimes.addLast(timestamp)
@@ -540,6 +571,7 @@ class VideoDecoder(
 
     fun release() {
         isRunning = false
+        pendingRender = null
         try {
             availableInputBuffers.clear()
             decoder?.stop()
