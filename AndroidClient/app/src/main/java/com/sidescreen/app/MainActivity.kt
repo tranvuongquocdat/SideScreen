@@ -42,6 +42,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
 import java.net.Socket
+import kotlin.math.roundToInt
 
 private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
 
@@ -76,19 +77,33 @@ class MainActivity : AppCompatActivity() {
     private var displayFlipHorizontal = false
     private var displayFlipVertical = false
 
-    // Mac cursor drawn locally (wire types 19–21). Position arrives on the socket thread
-    // and is applied on the UI thread, coalesced so a burst costs one view update.
+    // Mac cursor drawn locally (wire types 19–21). On API 29+ it is its own SurfaceFlinger
+    // layer moved straight from the socket thread; otherwise (and for mirrored streams) an
+    // ImageView updated on the UI thread, coalesced so a burst costs one view update.
+    private val cursorLayer: CursorLayer? = if (Build.VERSION.SDK_INT >= 29) CursorLayer() else null
+
+    @Volatile private var videoSurfaceWidth = 0
+
+    @Volatile private var videoSurfaceHeight = 0
+
     @Volatile private var cursorX = 0f
 
     @Volatile private var cursorY = 0f
 
     @Volatile private var cursorVisible = false
 
-    private var cursorWidthFrac = 0f
-    private var cursorHeightFrac = 0f
-    private var cursorHotXFrac = 0f
-    private var cursorHotYFrac = 0f
-    private var cursorHasImage = false
+    @Volatile private var cursorWidthFrac = 0f
+
+    @Volatile private var cursorHeightFrac = 0f
+
+    @Volatile private var cursorHotXFrac = 0f
+
+    @Volatile private var cursorHotYFrac = 0f
+
+    @Volatile private var cursorHasImage = false
+
+    @Volatile private var cursorBitmap: android.graphics.Bitmap? = null
+
     private val cursorUpdatePending = java.util.concurrent.atomic.AtomicBoolean(false)
     private val applyCursorRunnable =
         Runnable {
@@ -339,6 +354,7 @@ class MainActivity : AppCompatActivity() {
                 override fun surfaceCreated(holder: SurfaceHolder) {
                     mainDiag("surfaceCreated")
                     log("Surface created")
+                    if (Build.VERSION.SDK_INT >= 29) cursorLayer?.attach(binding.surfaceView)
                 }
 
                 override fun surfaceChanged(
@@ -350,12 +366,21 @@ class MainActivity : AppCompatActivity() {
                     mainDiag("surfaceChanged: ${width}x$height")
                     log("Surface changed: ${width}x$height")
                     currentSurfaceHolder = holder
+                    videoSurfaceWidth = width
+                    videoSurfaceHeight = height
                     initializeDecoderForCurrentSurface()
+                    if (drawCursorImageOnLayer()) {
+                        placeCursorOnLayer()
+                        binding.cursorOverlay.visibility = View.GONE
+                    }
                 }
 
                 override fun surfaceDestroyed(holder: SurfaceHolder) {
                     mainDiag("surfaceDestroyed")
                     log("Surface destroyed")
+                    cursorLayer?.detach()
+                    videoSurfaceWidth = 0
+                    videoSurfaceHeight = 0
                     if (!decoderUsingTextureView) {
                         videoDecoder?.release()
                         videoDecoder = null
@@ -1714,26 +1739,71 @@ class MainActivity : AppCompatActivity() {
             cursorX = x
             cursorY = y
             cursorVisible = visible
-            if (cursorUpdatePending.compareAndSet(false, true)) {
+            if (!placeCursorOnLayer() && cursorUpdatePending.compareAndSet(false, true)) {
                 binding.cursorOverlay.post(applyCursorRunnable)
             }
         }
         streamClient?.onCursorImage = { bitmap, w, h, hotX, hotY ->
-            runOnUiThread {
-                binding.cursorOverlay.setImageBitmap(bitmap)
-                cursorWidthFrac = w
-                cursorHeightFrac = h
-                cursorHotXFrac = hotX
-                cursorHotYFrac = hotY
-                cursorHasImage = true
-                applyCursor()
+            cursorBitmap = bitmap
+            cursorWidthFrac = w
+            cursorHeightFrac = h
+            cursorHotXFrac = hotX
+            cursorHotYFrac = hotY
+            cursorHasImage = true
+            if (drawCursorImageOnLayer()) {
+                placeCursorOnLayer()
+            } else {
+                runOnUiThread {
+                    binding.cursorOverlay.setImageBitmap(bitmap)
+                    applyCursor()
+                }
             }
         }
+    }
+
+    /** Any thread. The cursor layer, when it can be used for the current stream. */
+    private fun usableCursorLayer(): CursorLayer? {
+        val layer = cursorLayer ?: return null
+        if (!layer.isReady || displayFlipHorizontal || displayFlipVertical) return null
+        if (videoSurfaceWidth == 0 || videoSurfaceHeight == 0) return null
+        return layer
+    }
+
+    /** Any thread. False when the ImageView path has to draw the image instead. */
+    private fun drawCursorImageOnLayer(): Boolean {
+        val layer = usableCursorLayer() ?: return false
+        val bitmap = cursorBitmap ?: return false
+        layer.setImage(
+            bitmap,
+            (cursorWidthFrac * videoSurfaceWidth).roundToInt(),
+            (cursorHeightFrac * videoSurfaceHeight).roundToInt(),
+        )
+        return true
+    }
+
+    /** Any thread. False when the ImageView path has to place the cursor instead. */
+    private fun placeCursorOnLayer(): Boolean {
+        val layer = usableCursorLayer() ?: return false
+        val surfaceW = videoSurfaceWidth
+        val surfaceH = videoSurfaceHeight
+        val w = (cursorWidthFrac * surfaceW).roundToInt()
+        val h = (cursorHeightFrac * surfaceH).roundToInt()
+        layer.move(
+            cursorX * surfaceW - cursorHotXFrac * w,
+            cursorY * surfaceH - cursorHotYFrac * h,
+            cursorVisible && cursorHasImage && isConnected,
+        )
+        return true
     }
 
     /** UI thread. Places the cursor so its hotspot sits on the Mac pointer position. */
     private fun applyCursor() {
         val cursor = binding.cursorOverlay
+        if (placeCursorOnLayer()) {
+            if (cursor.visibility != View.GONE) cursor.visibility = View.GONE
+            return
+        }
+        cursorLayer?.move(0f, 0f, false)
         val video = if (binding.textureView.visibility == View.VISIBLE) binding.textureView else binding.surfaceView
         val viewW = video.width
         val viewH = video.height
@@ -1768,6 +1838,8 @@ class MainActivity : AppCompatActivity() {
     private fun hideCursorOverlay() {
         cursorVisible = false
         cursorHasImage = false
+        cursorBitmap = null
+        cursorLayer?.move(0f, 0f, false)
         binding.cursorOverlay.visibility = View.GONE
         binding.cursorOverlay.setImageDrawable(null)
     }
