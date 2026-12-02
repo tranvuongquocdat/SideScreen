@@ -134,7 +134,7 @@ class StreamClient(
                     Socket(host, port).apply {
                         tcpNoDelay = true
                     }
-                inputStream = DataInputStream(java.io.BufferedInputStream(socket?.getInputStream(), 65536))
+                inputStream = socket?.let(::bufferedInput)
                 outputStream = java.io.DataOutputStream(socket?.getOutputStream())
                 streamCodecIsHevc = true
                 codecNegotiated = false
@@ -361,7 +361,7 @@ class StreamClient(
         when (status) {
             AuthHandshake.ResponseStatus.OK -> {
                 socket = s
-                inputStream = DataInputStream(java.io.BufferedInputStream(s.getInputStream(), 65536))
+                inputStream = bufferedInput(s)
                 outputStream = java.io.DataOutputStream(s.getOutputStream())
                 streamCodecIsHevc = true
                 codecNegotiated = false
@@ -393,6 +393,10 @@ class StreamClient(
             }
         }
     }
+
+    /** Buffered reader that also acks every read at once (see QuickAckInputStream). */
+    private fun bufferedInput(s: Socket) =
+        DataInputStream(java.io.BufferedInputStream(QuickAckInputStream(s.getInputStream(), s), 65536))
 
     private fun advertiseDesktopGeometrySupport() {
         outputStream?.let { out ->
