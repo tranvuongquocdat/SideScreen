@@ -14,12 +14,15 @@ final class CursorTracker {
     private let queue = DispatchQueue(label: "cursorTracker", qos: .userInteractive)
     private var positionTimer: DispatchSourceTimer?
     private var imageTimer: Timer?
+    private var keyMonitor: Any?
 
     // Queue-confined
     private var displayID: CGDirectDisplayID = 0
     private var lastX: UInt16 = .max
     private var lastY: UInt16 = .max
     private var lastVisible: Bool?
+    /// macOS hides the pointer while you type until the mouse moves; mirror that.
+    private var hiddenByTyping = false
 
     // Main-thread confined
     private var mainDisplayID: CGDirectDisplayID = 0
@@ -43,6 +46,14 @@ final class CursorTracker {
             self.lastX = .max
             self.lastY = .max
             self.lastVisible = nil
+            self.hiddenByTyping = false
+        }
+
+        // Global key monitors need Accessibility, which touch input already requires.
+        // Shortcuts (⌘/⌃) do not hide the pointer on macOS either.
+        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.modifierFlags.isDisjoint(with: [.command, .control]) else { return }
+            self?.queue.async { self?.hiddenByTyping = true }
         }
 
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
@@ -82,6 +93,8 @@ final class CursorTracker {
         positionTimer = nil
         imageTimer?.invalidate()
         imageTimer = nil
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
         debugLog("Cursor tracker stopped")
     }
 
@@ -97,15 +110,20 @@ final class CursorTracker {
         let x = Self.fraction(location.x - bounds.minX, of: bounds.width)
         let y = Self.fraction(location.y - bounds.minY, of: bounds.height)
 
-        if inside {
+        if hiddenByTyping, lastVisible != nil, x != lastX || y != lastY {
+            hiddenByTyping = false
+        }
+        let visible = inside && !hiddenByTyping
+
+        if visible {
             guard lastVisible != true || x != lastX || y != lastY else { return }
         } else {
             guard lastVisible != false else { return }
         }
-        lastVisible = inside
+        lastVisible = visible
         lastX = x
         lastY = y
-        server.sendCursorPosition(x: x, y: y, visible: inside)
+        server.sendCursorPosition(x: x, y: y, visible: visible)
     }
 
     private static func fraction(_ value: CGFloat, of total: CGFloat) -> UInt16 {
