@@ -26,6 +26,9 @@ class VideoEncoder {
 
     private var compressionSession: VTCompressionSession?
     var onEncodedFrame: ((Data, UInt64, Bool) -> Void)?  // data, timestamp, isKeyframe
+    /// Called once per submitted frame when VideoToolbox is done with it
+    /// (encoded, dropped or failed), after onEncodedFrame. Drives flow control.
+    var onFrameCompleted: (() -> Void)?
     private var width: Int
     private var height: Int
     let codec: StreamCodec
@@ -269,21 +272,21 @@ class VideoEncoder {
 private let nalStartCode: [UInt8] = [0, 0, 0, 1]
 
 private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallbackRefCon, sourceFrameRefCon, status, _, sampleBuffer) in
-    guard status == noErr,
-          let sampleBuffer = sampleBuffer,
-          let refcon = outputCallbackRefCon else {
-        return
-    }
-
-    let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
-
-    // Get timestamp for frame age tracking
+    // Get timestamp for frame age tracking (and free the refcon on every path)
     let timestamp: UInt64
     if let refcon = sourceFrameRefCon {
         timestamp = refcon.load(as: UInt64.self)
         refcon.deallocate()
     } else {
         timestamp = DispatchTime.now().uptimeNanoseconds
+    }
+
+    guard let refcon = outputCallbackRefCon else { return }
+    let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
+    defer { encoder.onFrameCompleted?() }
+
+    guard status == noErr, let sampleBuffer = sampleBuffer else {
+        return
     }
 
     // Extract encoded data

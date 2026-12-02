@@ -49,6 +49,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var streamingServer: StreamingServer?
     var screenCapture: ScreenCapture?
     var virtualDisplayManager: VirtualDisplayManager?
+    /// Sends the cursor to clients that draw it themselves (type 19).
+    let cursorTracker = CursorTracker()
+    /// True while the connected client draws the cursor: captures built
+    /// during that time (profile switch, rebuild) must leave it out too.
+    private var cursorOverlayActive = false
     var settings = DisplaySettings()
     var settingsWindow: SettingsWindowController?
     var statusItem: NSStatusItem?
@@ -643,6 +648,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.screenCapture?.requestKeyframeOrReplayCachedFrame(force: force)
             }
 
+            // Network queue: flip the capture first, so the very next frame
+            // already matches what the client will draw.
+            streamingServer?.onCursorOverlayChanged = { [weak self] active in
+                guard let self else { return }
+                self.screenCapture?.setCursorInCapture(!active)
+                Task { @MainActor in
+                    self.cursorOverlayActive = active
+                    if active, let server = self.streamingServer, let id = self.virtualDisplayManager?.displayID {
+                        self.cursorTracker.start(server: server, displayID: id)
+                    } else {
+                        self.cursorTracker.stop()
+                    }
+                }
+            }
+
             streamingServer?.onClientDisconnected = { [weak self] in
                 guard let self = self else { return }
                 Task { @MainActor in
@@ -742,7 +762,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         lastAppliedRefreshRate = settings.effectiveRefreshRate
+        if cursorOverlayActive { capture.setCursorInCapture(false) }
         try await capture.setupForVirtualDisplay(displayID, refreshRate: settings.effectiveRefreshRate)
+        if cursorOverlayActive { cursorTracker.updateDisplay(displayID) }
         return capture
     }
 
@@ -914,6 +936,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func stopServer() {
+        cursorTracker.stop()
+        cursorOverlayActive = false
         tearDownServerResources(saveDisplayPosition: true)
         syncCurrentProfile()
         activeProfileKey = nil

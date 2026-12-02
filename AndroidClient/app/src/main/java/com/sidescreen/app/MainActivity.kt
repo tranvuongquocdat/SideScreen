@@ -75,6 +75,26 @@ class MainActivity : AppCompatActivity() {
     private var displayRotation = 0 // 0, 90, 180, 270 degrees
     private var displayFlipHorizontal = false
     private var displayFlipVertical = false
+
+    // Mac cursor drawn locally (wire types 19–21). Position arrives on the socket thread
+    // and is applied on the UI thread, coalesced so a burst costs one view update.
+    @Volatile private var cursorX = 0f
+
+    @Volatile private var cursorY = 0f
+
+    @Volatile private var cursorVisible = false
+
+    private var cursorWidthFrac = 0f
+    private var cursorHeightFrac = 0f
+    private var cursorHotXFrac = 0f
+    private var cursorHotYFrac = 0f
+    private var cursorHasImage = false
+    private val cursorUpdatePending = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val applyCursorRunnable =
+        Runnable {
+            cursorUpdatePending.set(false)
+            applyCursor()
+        }
     private var wakeLock: PowerManager.WakeLock? = null
     private var pingJob: kotlinx.coroutines.Job? = null
 
@@ -1221,6 +1241,7 @@ class MainActivity : AppCompatActivity() {
      * Wire up all StreamClient callbacks. Used by both USB connect() and wireless connectWireless().
      */
     private fun setupStreamClientCallbacks() {
+        attachCursorCallbacks()
         streamClient?.onFrameReceived = { frameData, frameSize, timestamp, isKeyframe ->
             val dec = videoDecoder
             if (dec != null) {
@@ -1275,6 +1296,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     stopPingTimer()
+                    hideCursorOverlay()
                     disableFullscreenMode()
                     resetOrientationToSensor()
                     binding.settingsPanel.visibility = View.VISIBLE
@@ -1483,6 +1505,7 @@ class MainActivity : AppCompatActivity() {
                 log("Connecting to $host:$port...")
 
                 streamClient = StreamClient(host, port, applicationContext)
+                attachCursorCallbacks()
                 streamClient?.onFrameReceived = { frameData, frameSize, timestamp, isKeyframe ->
                     val dec = videoDecoder
                     if (dec != null) {
@@ -1549,6 +1572,7 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             // Stop ping timer
                             stopPingTimer()
+                            hideCursorOverlay()
 
                             // Exit fullscreen mode when disconnected
                             disableFullscreenMode()
@@ -1683,6 +1707,69 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             log("⚠️ Cleanup error: ${e.message}")
         }
+    }
+
+    private fun attachCursorCallbacks() {
+        streamClient?.onCursorPosition = { x, y, visible ->
+            cursorX = x
+            cursorY = y
+            cursorVisible = visible
+            if (cursorUpdatePending.compareAndSet(false, true)) {
+                binding.cursorOverlay.post(applyCursorRunnable)
+            }
+        }
+        streamClient?.onCursorImage = { bitmap, w, h, hotX, hotY ->
+            runOnUiThread {
+                binding.cursorOverlay.setImageBitmap(bitmap)
+                cursorWidthFrac = w
+                cursorHeightFrac = h
+                cursorHotXFrac = hotX
+                cursorHotYFrac = hotY
+                cursorHasImage = true
+                applyCursor()
+            }
+        }
+    }
+
+    /** UI thread. Places the cursor so its hotspot sits on the Mac pointer position. */
+    private fun applyCursor() {
+        val cursor = binding.cursorOverlay
+        val video = if (binding.textureView.visibility == View.VISIBLE) binding.textureView else binding.surfaceView
+        val viewW = video.width
+        val viewH = video.height
+        if (!cursorVisible || !cursorHasImage || viewW == 0 || viewH == 0 || !isConnected) {
+            if (cursor.visibility != View.GONE) cursor.visibility = View.GONE
+            return
+        }
+
+        val w = (cursorWidthFrac * viewW).toInt().coerceAtLeast(1)
+        val h = (cursorHeightFrac * viewH).toInt().coerceAtLeast(1)
+        val lp = cursor.layoutParams
+        if (lp.width != w || lp.height != h) {
+            lp.width = w
+            lp.height = h
+            cursor.layoutParams = lp
+        }
+
+        // Mirrored streams show a mirrored desktop; mirror the pointer with it.
+        cursor.scaleX = if (displayFlipHorizontal) -1f else 1f
+        cursor.scaleY = if (displayFlipVertical) -1f else 1f
+        cursor.pivotX = 0f
+        cursor.pivotY = 0f
+        val px = (if (displayFlipHorizontal) 1f - cursorX else cursorX) * viewW + video.x
+        val py = (if (displayFlipVertical) 1f - cursorY else cursorY) * viewH + video.y
+        val hotX = cursorHotXFrac * w * cursor.scaleX
+        val hotY = cursorHotYFrac * h * cursor.scaleY
+        cursor.translationX = px - hotX
+        cursor.translationY = py - hotY
+        if (cursor.visibility != View.VISIBLE) cursor.visibility = View.VISIBLE
+    }
+
+    private fun hideCursorOverlay() {
+        cursorVisible = false
+        cursorHasImage = false
+        binding.cursorOverlay.visibility = View.GONE
+        binding.cursorOverlay.setImageDrawable(null)
     }
 
     private fun handleTouch(

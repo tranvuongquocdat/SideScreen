@@ -78,6 +78,19 @@ class ScreenCapture {
     private var encodeQueue: DispatchQueue?
     private var pendingEncodes: Int32 = 0
     private var lastPixelBuffer: CVPixelBuffer?
+    /// Latest-wins slot: at most one frame encodes while at most one waits,
+    /// and a newer capture replaces the waiting one, so the encoder always
+    /// picks up the freshest picture instead of a queue of stale ones.
+    private let encodeSlotLock = NSLock()
+    private var encodeBusy = false
+    private var encodeBusySinceNs: UInt64 = 0
+    private var waitingFrame: (CVPixelBuffer, CMTime)?
+
+    /// Whether the cursor is composited into the video. Off while a client
+    /// that draws the cursor itself (type 19) is connected.
+    private var showsCursorInCapture = true
+    private var currentStreamConfig: SCStreamConfiguration?
+    private var currentStreamFilter: SCContentFilter?
 
     /// Callback when capture method changes (e.g. SCStream → CGDisplayStream fallback)
     var onCaptureMethodChanged: ((String) -> Void)?
@@ -112,16 +125,14 @@ class ScreenCapture {
 
         requestKeyframe()
 
-        guard let encoder, let cached = lastPixelBuffer else { return }
+        guard encoder != nil, let cached = lastPixelBuffer else { return }
 
         let pts = CMTime(
             value: CMTimeValue(DispatchTime.now().uptimeNanoseconds / 1000),
             timescale: 1_000_000
         )
 
-        encodeQueue?.async {
-            encoder.encode(pixelBuffer: cached, presentationTimeStamp: pts)
-        }
+        submitLatest(cached, pts: pts)
     }
 
     var displayWidth: Int {
@@ -357,7 +368,7 @@ class ScreenCapture {
         // shadows (#55). Limited range is what every decoder/GPU assumes by
         // default, so it renders identically everywhere.
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        config.showsCursor = true
+        config.showsCursor = showsCursorInCapture
         config.queueDepth = 4
         config.capturesAudio = false
         config.backgroundColor = .clear
@@ -367,7 +378,9 @@ class ScreenCapture {
         try scStream.addStreamOutput(output, type: .screen, sampleHandlerQueue: .global(qos: .userInteractive))
 
         stream = scStream
-        debugLog("Stream configured: \(width)x\(height) @ \(fps)fps (with delegate)")
+        currentStreamConfig = config
+        currentStreamFilter = filter
+        debugLog("Stream configured: \(width)x\(height) @ \(fps)fps (with delegate, cursor=\(showsCursorInCapture ? "in video" : "client-side"))")
     }
 
     // MARK: - Shared frame handler (used by both startStreaming and restartStream)
@@ -398,27 +411,113 @@ class ScreenCapture {
 
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-            // Backpressure: skip if encode queue already has 2+ frames pending
-            let pending = OSAtomicAdd32(0, &self.pendingEncodes)
-            if pending >= 2 {
-                return
-            }
-
+            let buffer: CVPixelBuffer
             if let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 self.lastPixelBuffer = imageBuffer
-                OSAtomicIncrement32(&self.pendingEncodes)
-                queue.async {
-                    self.encoder?.encode(pixelBuffer: imageBuffer, presentationTimeStamp: pts)
-                    OSAtomicDecrement32(&self.pendingEncodes)
-                }
+                buffer = imageBuffer
             } else if let cached = self.lastPixelBuffer {
-                OSAtomicIncrement32(&self.pendingEncodes)
-                queue.async {
-                    self.encoder?.encode(pixelBuffer: cached, presentationTimeStamp: pts)
-                    OSAtomicDecrement32(&self.pendingEncodes)
-                }
+                buffer = cached
+            } else {
+                return
+            }
+            self.submitLatest(buffer, pts: pts, on: queue)
+        }
+    }
+
+    /// Encode `buffer` now if the encoder is idle; otherwise park it as the
+    /// one waiting frame (replacing an older one). The last frame of a burst
+    /// is never lost, unlike dropping on backpressure.
+    private func submitLatest(_ buffer: CVPixelBuffer, pts: CMTime, on queue: DispatchQueue? = nil) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        encodeSlotLock.lock()
+        // The watchdog covers a completion that never comes (an encoder torn
+        // down mid-frame): never let one lost callback freeze the stream.
+        if encodeBusy && now &- encodeBusySinceNs < Self.encodeWatchdogNs {
+            waitingFrame = (buffer, pts)
+            encodeSlotLock.unlock()
+            return
+        }
+        encodeBusy = true
+        encodeBusySinceNs = now
+        waitingFrame = nil
+        encodeSlotLock.unlock()
+        dispatchEncode(buffer, pts: pts, on: queue)
+    }
+
+    private func dispatchEncode(_ buffer: CVPixelBuffer, pts: CMTime, on queue: DispatchQueue?) {
+        guard let queue = queue ?? encodeQueue else {
+            encodeSlotLock.withLock { encodeBusy = false }
+            return
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let encoder = self.encoder {
+                encoder.encode(pixelBuffer: buffer, presentationTimeStamp: pts)
+            } else {
+                self.encodeFinished()
             }
         }
+    }
+
+    /// VideoToolbox finished the in-flight frame: start the waiting one, if any.
+    private func encodeFinished() {
+        encodeSlotLock.lock()
+        guard let (buffer, pts) = waitingFrame else {
+            encodeBusy = false
+            encodeSlotLock.unlock()
+            return
+        }
+        waitingFrame = nil
+        encodeBusySinceNs = DispatchTime.now().uptimeNanoseconds
+        encodeSlotLock.unlock()
+        dispatchEncode(buffer, pts: pts, on: nil)
+    }
+
+    private func attachFlowControl(to encoder: VideoEncoder) {
+        encoder.onFrameCompleted = { [weak self] in self?.encodeFinished() }
+        encodeSlotLock.withLock {
+            encodeBusy = false
+            waitingFrame = nil
+        }
+    }
+
+    private static let encodeWatchdogNs: UInt64 = 100_000_000
+
+    /// Put the cursor in the video (`true`) or leave it to the client. Applied
+    /// live to a running SCStream; the CGDisplayStream fallback picks it up
+    /// when it is next created.
+    func setCursorInCapture(_ show: Bool) {
+        guard showsCursorInCapture != show else { return }
+        showsCursorInCapture = show
+        debugLog("Cursor \(show ? "composited into video" : "drawn by the client")")
+        guard let stream, let config = currentStreamConfig else { return }
+        config.showsCursor = show
+        Task {
+            do {
+                try await stream.updateConfiguration(config)
+            } catch {
+                debugLog("Failed to update cursor capture: \(error)")
+            }
+            await refreshStillFrame()
+        }
+    }
+
+    /// A static screen sends no new frame on its own, and the cached frame
+    /// still has the old cursor state baked in. Grab one fresh picture with
+    /// the current configuration (macOS 14+) and send it as a keyframe, so a
+    /// stale pointer never lingers in the video.
+    private func refreshStillFrame() async {
+        if #available(macOS 14.0, *), let filter = currentStreamFilter, let config = currentStreamConfig {
+            do {
+                let sample = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config)
+                if let buffer = CMSampleBufferGetImageBuffer(sample) {
+                    lastPixelBuffer = buffer
+                }
+            } catch {
+                debugLog("Still-frame refresh failed: \(error)")
+            }
+        }
+        requestKeyframeOrReplayCachedFrame(force: true)
     }
 
     // MARK: - Start streaming
@@ -444,6 +543,7 @@ class ScreenCapture {
         encoder?.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
         }
+        if let encoder { attachFlowControl(to: encoder) }
 
         // Apply any keyframe request that arrived before the encoder existed
         let shouldForceInitialKeyframe = keyframeRequestLock.withLock { state -> Bool in
@@ -515,9 +615,7 @@ class ScreenCapture {
                         value: CMTimeValue(DispatchTime.now().uptimeNanoseconds / 1000),
                         timescale: 1_000_000
                     )
-                    self.encodeQueue?.async {
-                        self.encoder?.encode(pixelBuffer: lastBuffer, presentationTimeStamp: pts)
-                    }
+                    self.submitLatest(lastBuffer, pts: pts)
                     self.stateLock.withLock { $0.lastFrameTime = DispatchTime.now() }
                     // Keep monitoring — real errors are handled by the SCStream error delegate
                 } else {
@@ -686,7 +784,7 @@ class ScreenCapture {
         // composites the cursor at all (the key defaults to false), so any
         // session that degrades to CGDisplayStream loses the pointer on the
         // tablet even when WindowServer is healthy.
-        let streamProps = [CGDisplayStream.showCursor as String: true] as CFDictionary
+        let streamProps = [CGDisplayStream.showCursor as String: showsCursorInCapture] as CFDictionary
 
         guard let displayStream = CGDisplayStream(
             dispatchQueueDisplay: displayID,
@@ -713,6 +811,8 @@ class ScreenCapture {
 
                 // Use CMClock for accurate timestamps instead of raw Mach time
                 let pts = CMClockGetTime(CMClockGetHostTimeClock())
+                // Encoded straight away, outside the latest-wins slot: a
+                // CGDisplayStream surface may be recycled once this returns.
                 self.encoder?.encode(pixelBuffer: pb, presentationTimeStamp: pts)
             }
         ) else {
@@ -784,6 +884,7 @@ class ScreenCapture {
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
         }
         newEncoder.requestKeyframe()
+        attachFlowControl(to: newEncoder)
         encoder = newEncoder
 
         restartStream()
