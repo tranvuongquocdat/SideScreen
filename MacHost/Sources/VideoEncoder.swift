@@ -33,8 +33,9 @@ class VideoEncoder {
     private var quality: String = "medium"
     private var gamingBoost: Bool = false
     private var frameRate: Int = 60
+    private let isWireless: Bool
     private let stateLock = OSAllocatedUnfairLock(initialState: EncoderState())
-    init(width: Int, height: Int, codec: StreamCodec = .hevc, bitrateMbps: Int = 20, quality: String = "ultralow", gamingBoost: Bool = false, frameRate: Int = 60) {
+    init(width: Int, height: Int, codec: StreamCodec = .hevc, bitrateMbps: Int = 20, quality: String = "ultralow", gamingBoost: Bool = false, frameRate: Int = 60, isWireless: Bool = false) {
         self.width = width
         self.height = height
         self.codec = codec
@@ -42,6 +43,7 @@ class VideoEncoder {
         self.quality = gamingBoost ? "ultralow" : quality
         self.gamingBoost = gamingBoost
         self.frameRate = frameRate
+        self.isWireless = isWireless
         setupCompressionSession()
     }
 
@@ -84,6 +86,7 @@ class VideoEncoder {
 
         let onlyBitrateChanged = settings.quality == current.quality && settings.gamingBoost == current.gamingBoost
         if onlyBitrateChanged, let session = compressionSession, setAverageBitRate(on: session) == noErr {
+            applyWirelessCongestionTuning(to: session)
             debugLog("VideoToolbox bitrate updated live (\(bitrateMbps)Mbps)")
             return
         }
@@ -97,9 +100,46 @@ class VideoEncoder {
         setupCompressionSession()
     }
 
+    private var baseQualityValue: Float {
+        if gamingBoost {
+            return 0.3
+        }
+        switch quality {
+        case "ultralow": return 0.5
+        case "low": return 0.65
+        case "medium": return 0.8
+        case "high": return 0.9
+        default: return 0.5
+        }
+    }
+
+    /// Under congested wireless conditions (<= 6 Mbps), VideoToolbox's quality
+    /// target can override AverageBitRate and emit multi-megabit bursts.
+    /// Lowering quality and applying a 1.4x data-rate cap keeps TCP buffers small.
+    private func applyWirelessCongestionTuning(to session: VTCompressionSession) {
+        guard isWireless else { return }
+        if bitrateMbps <= 6 {
+            let adaptiveQuality: Float
+            if bitrateMbps <= 2 {
+                adaptiveQuality = 0.25
+            } else if bitrateMbps <= 4 {
+                adaptiveQuality = 0.35
+            } else {
+                adaptiveQuality = min(baseQualityValue, 0.45)
+            }
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: adaptiveQuality as CFNumber)
+            let maxBytesPerSec = Int(Double(bitrateMbps) * 1_000_000.0 / 8.0 * 1.4)
+            let limits: [NSNumber] = [NSNumber(value: maxBytesPerSec), NSNumber(value: 1.0)]
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        } else {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: baseQualityValue as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [] as CFArray)
+        }
+    }
+
     @discardableResult
     private func setAverageBitRate(on session: VTCompressionSession) -> OSStatus {
-        let bitrateBps = Self.averageBitRateBps(bitrateMbps: bitrateMbps, gamingBoost: gamingBoost)
+        let bitrateBps = Self.averageBitRateBps(bitrateMbps: bitrateMbps, gamingBoost: gamingBoost, isWireless: isWireless)
         return VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrateBps as CFNumber)
     }
 
@@ -109,11 +149,10 @@ class VideoEncoder {
     /// (about 2147 Mbps) it rejects the value (-12900) up to 4294 Mbps, and
     /// wraps it beyond that (5000 Mbps is stored as 705 Mbps). The slider
     /// goes to 5000, so cap at the largest value it accepts.
-    static func averageBitRateBps(bitrateMbps: Int, gamingBoost: Bool) -> Int {
-        // Dynamic bitrate - remove strict rate limiting for smoother streaming
-        // All-intra needs higher bitrate for text sharpness
-        // USB-C supports 5Gbps, so 80-100Mbps is fine
-        let effectiveBitrate = gamingBoost ? bitrateMbps : max(bitrateMbps, 60)
+    static func averageBitRateBps(bitrateMbps: Int, gamingBoost: Bool, isWireless: Bool = false) -> Int {
+        // USB-C keeps the 60 Mbps floor for text sharpness; wireless sessions
+        // honor the adaptive ceiling directly so congestion control can step down.
+        let effectiveBitrate = (gamingBoost || isWireless) ? bitrateMbps : max(bitrateMbps, 60)
         return min(effectiveBitrate * 1_000_000, Int(Int32.max))
     }
 
@@ -186,6 +225,7 @@ class VideoEncoder {
             }
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: qualityValue as CFNumber)
+        applyWirelessCongestionTuning(to: session)
 
         // Use VBR (variable bitrate) instead of CBR for burst capacity during fast scene changes
         // CBR causes over-quantization (blocky artifacts) when scene complexity spikes

@@ -25,6 +25,7 @@ private class StreamDelegate: NSObject, SCStreamDelegate {
 
 class ScreenCapture {
     private var stream: SCStream?
+    private var streamConfiguration: SCStreamConfiguration?
     private var streamOutput: StreamOutput?
     private var streamDelegate: StreamDelegate?
     private var encoder: VideoEncoder?
@@ -367,6 +368,7 @@ class ScreenCapture {
         try scStream.addStreamOutput(output, type: .screen, sampleHandlerQueue: .global(qos: .userInteractive))
 
         stream = scStream
+        streamConfiguration = config
         debugLog("Stream configured: \(width)x\(height) @ \(fps)fps (with delegate)")
     }
 
@@ -423,13 +425,18 @@ class ScreenCapture {
 
     // MARK: - Start streaming
 
-    func startStreaming(to server: StreamingServer?, bitrateMbps: Int = 20, quality: String = "medium", gamingBoost: Bool = false, frameRate: Int = 60) {
+    private var currentIsWireless: Bool = false
+    private var adaptiveMaxFps: Int?
+
+    func startStreaming(to server: StreamingServer?, bitrateMbps: Int = 20, quality: String = "medium", gamingBoost: Bool = false, frameRate: Int = 60, isWireless: Bool = false) {
         // Save parameters for potential restart
         currentServer = server
         currentBitrateMbps = bitrateMbps
         currentQuality = quality
         currentGamingBoost = gamingBoost
         currentFrameRate = frameRate
+        currentIsWireless = isWireless
+        adaptiveMaxFps = nil
 
         isStreaming = true
 
@@ -440,7 +447,7 @@ class ScreenCapture {
 
         let (width, height) = encodeSize(for: codec)
 
-        encoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost, frameRate: frameRate)
+        encoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost, frameRate: frameRate, isWireless: isWireless)
         encoder?.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
         }
@@ -735,7 +742,31 @@ class ScreenCapture {
     // MARK: - Settings update
 
     func updateEncoderSettings(bitrateMbps: Int, quality: String, gamingBoost: Bool) {
+        currentBitrateMbps = bitrateMbps
+        currentQuality = quality
+        currentGamingBoost = gamingBoost
         encoder?.updateSettings(bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost)
+    }
+
+    /// Dynamically updates SCStream capture interval on congested wireless links
+    /// without restarting the stream.
+    func setWirelessAdaptiveMaxFps(_ targetFps: Int) {
+        let clamped = max(15, min(refreshRate, targetFps))
+        guard adaptiveMaxFps != clamped else { return }
+        adaptiveMaxFps = clamped
+        guard !stateLock.withLock({ $0.fallbackActive }) else { return }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let currentStream = self.stream,
+                  let configuration = self.streamConfiguration else { return }
+            configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clamped))
+            do {
+                try await currentStream.updateConfiguration(configuration)
+                debugLog("Wireless adaptive capture FPS -> \(clamped) Hz")
+            } catch {
+                debugLog("Wireless adaptive FPS update failed: \(error)")
+            }
+        }
     }
 
     /// Switch the wire codec. No-op when unchanged. When changed mid-stream,

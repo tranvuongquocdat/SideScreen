@@ -172,6 +172,11 @@ class StreamingServer {
     var onTouchEvent: ((Float, Float, Int, Int, Float, Float) -> Void)?
     var onStats: ((Double, Double) -> Void)?
     var onKeyframeRequested: ((Bool) -> Void)?
+    /// Reports observed TCP send-queue drain delay (ms) roughly once per second
+    /// so wireless congestion control can react without wire-protocol changes.
+    var onSendDelaySample: ((Int) -> Void)?
+    private var lastSendDelayReportNs: UInt64 = 0
+    private var maxSendDelayWindowMs: Int = 0
     // Whether host wants to receive touch events from client. Ping/pong is
     // handled regardless. When false, incoming touch frames are dropped
     // immediately without parsing or dispatching to main queue.
@@ -957,9 +962,23 @@ class StreamingServer {
 
             let packet = self.makeFramePacket(data, timestamp: timestamp, isKeyframe: isKeyframe)
 
-            connection.send(content: packet, completion: .contentProcessed { error in
+            let sendStartNs = DispatchTime.now().uptimeNanoseconds
+            connection.send(content: packet, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
                 if error != nil {
                     self.droppedFrames += 1
+                    return
+                }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let drainMs = Int((nowNs &- sendStartNs) / 1_000_000)
+                if drainMs > self.maxSendDelayWindowMs {
+                    self.maxSendDelayWindowMs = drainMs
+                }
+                if nowNs &- self.lastSendDelayReportNs >= 1_000_000_000 {
+                    let sample = self.maxSendDelayWindowMs
+                    self.maxSendDelayWindowMs = 0
+                    self.lastSendDelayReportNs = nowNs
+                    self.onSendDelaySample?(sample)
                 }
             })
 

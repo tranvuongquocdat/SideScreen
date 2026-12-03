@@ -75,6 +75,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// The effective refresh rate the running pipeline was built with — lets
     /// the refresh-rate observer skip restarts that would change nothing.
     private var lastAppliedRefreshRate: Int?
+    private var wirelessBitrateController: WirelessBitrateController?
     var isDaemonMode = false // Deprecated: keeping variable for ABI compatibility but unused
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -642,6 +643,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             streamingServer?.onKeyframeRequested = { [weak self] force in
                 self?.screenCapture?.requestKeyframeOrReplayCachedFrame(force: force)
             }
+            streamingServer?.onSendDelaySample = { [weak self] delayMs in
+                guard let self, self.settings.connectionMode == .wireless else { return }
+                Task { @MainActor in
+                    var controller = self.wirelessBitrateController ?? WirelessBitrateController(maximumMbps: self.settings.effectiveBitrate)
+                    let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+                    let newRate = controller.observe(
+                        rttMs: max(1, delayMs),
+                        actualMbps: self.settings.currentBitrate,
+                        at: now
+                    )
+                    self.wirelessBitrateController = controller
+                    if let newRate {
+                        let adaptiveFps = controller.recommendedMaxFps(baseFps: self.settings.effectiveRefreshRate)
+                        debugLog("Wireless congestion sample \(delayMs)ms -> \(newRate)Mbps, maxFps=\(adaptiveFps)Hz")
+                        self.screenCapture?.updateEncoderSettings(
+                            bitrateMbps: newRate,
+                            quality: self.settings.effectiveQuality,
+                            gamingBoost: self.settings.gamingBoost
+                        )
+                        self.screenCapture?.setWirelessAdaptiveMaxFps(adaptiveFps)
+                    }
+                }
+            }
 
             streamingServer?.onClientDisconnected = { [weak self] in
                 guard let self = self else { return }
@@ -759,12 +783,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startStreaming(to server: StreamingServer) {
+        let isWireless = settings.connectionMode == .wireless
+        let initialBitrate: Int
+        if isWireless {
+            let controller = WirelessBitrateController(maximumMbps: settings.effectiveBitrate)
+            wirelessBitrateController = controller
+            initialBitrate = controller.currentMbps
+        } else {
+            wirelessBitrateController = nil
+            initialBitrate = settings.effectiveBitrate
+        }
         screenCapture?.startStreaming(
             to: server,
-            bitrateMbps: settings.effectiveBitrate,
+            bitrateMbps: initialBitrate,
             quality: settings.effectiveQuality,
             gamingBoost: settings.gamingBoost,
-            frameRate: settings.effectiveRefreshRate
+            frameRate: settings.effectiveRefreshRate,
+            isWireless: isWireless
         )
     }
 
