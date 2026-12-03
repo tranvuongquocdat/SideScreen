@@ -88,6 +88,8 @@ final class VideoEncoderSettingsTests: XCTestCase {
         XCTAssertEqual(VideoEncoder.averageBitRateBps(bitrateMbps: 1540, gamingBoost: false), 1_540_000_000)
         XCTAssertEqual(VideoEncoder.averageBitRateBps(bitrateMbps: 20, gamingBoost: false), 60_000_000)
         XCTAssertEqual(VideoEncoder.averageBitRateBps(bitrateMbps: 50, gamingBoost: true), 50_000_000)
+        XCTAssertEqual(VideoEncoder.averageBitRateBps(bitrateMbps: 4, gamingBoost: false, isWireless: true), 4_000_000)
+        XCTAssertEqual(VideoEncoder.averageBitRateBps(bitrateMbps: 2, gamingBoost: false, isWireless: true), 2_000_000)
     }
 }
 
