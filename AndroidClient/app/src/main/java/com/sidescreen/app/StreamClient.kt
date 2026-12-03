@@ -187,6 +187,7 @@ class StreamClient(
         try {
             val sock = Socket()
             sock.tcpNoDelay = true
+            sock.keepAlive = true
             val cm = context.getSystemService(ConnectivityManager::class.java)
             val wifiNetwork =
                 cm.allNetworks.firstOrNull { net ->
@@ -363,6 +364,12 @@ class StreamClient(
                 advertiseIdentity() // Likewise: the Mac picks this tablet's profile when type 8 lands
                 advertiseFrameMetadataSupport()
                 isConnected = true
+                // Detect silently stalled Wi-Fi links within 12s (client pings every 1s)
+                // so the receive loop exits cleanly and triggers auto-reconnect.
+                try {
+                    s.soTimeout = 12_000
+                } catch (_: Exception) {
+                }
                 diagLog("Wireless connected to $host:$port")
                 onConnectionStatus?.invoke(true)
                 receiveData()
