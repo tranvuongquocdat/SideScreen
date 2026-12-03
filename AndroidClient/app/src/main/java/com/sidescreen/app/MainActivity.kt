@@ -90,6 +90,9 @@ class MainActivity : AppCompatActivity() {
     private val checklistHandler = Handler(Looper.getMainLooper())
     private var checklistRunnable: Runnable? = null
     private var isConnected = false // Track connection state to prevent checklist conflicts
+    private var userInitiatedDisconnect = false
+    private var wirelessReconnectJob: Job? = null
+    private var wirelessReconnectAttempt = 0
 
     // Demo mode: plays a bundled clip so the app can be tried without a Mac
     private var demoPlayer: DemoPlayer? = null
@@ -1267,6 +1270,8 @@ class MainActivity : AppCompatActivity() {
                     // receive loop returns (that runs AFTER disconnect, causing
                     // a stale CONNECTED transition that hides the PAIRED_IDLE UI).
                     if (prefs.connectionMode == ConnectionMode.WIRELESS) {
+                        cancelWirelessAutoReconnect()
+                        wirelessReconnectAttempt = 0
                         val entry = pairedHostStorage.load()
                         wirelessController.onConnectSuccess(
                             entry?.macName ?: "Mac",
@@ -1287,9 +1292,20 @@ class MainActivity : AppCompatActivity() {
                         "onConnectionStatus(false) — mode=$mode, willTransition=$willTransition",
                     )
                     if (mode == ConnectionMode.WIRELESS) {
-                        // Don't restart checklist (it conflicts with wireless on Mac).
-                        // Tell wireless controller to show the idle/reconnect UI.
-                        wirelessController.onStreamDisconnected()
+                        val canAutoReconnect =
+                            WirelessReconnectPolicy.shouldAutoReconnect(
+                                isWireless = true,
+                                userInitiatedDisconnect = userInitiatedDisconnect,
+                                hasPairedHost = pairedHostStorage.load() != null,
+                                isActivityDestroyed = isDestroyed || isFinishing,
+                            )
+                        if (canAutoReconnect) {
+                            scheduleWirelessAutoReconnect()
+                        } else {
+                            // Don't restart checklist (it conflicts with wireless on Mac).
+                            // Tell wireless controller to show the idle/reconnect UI.
+                            wirelessController.onStreamDisconnected()
+                        }
                     } else {
                         log("📋 Restarting checklist updates")
                         startChecklistUpdates()
@@ -1449,6 +1465,8 @@ class MainActivity : AppCompatActivity() {
         deviceName: String,
         macName: String,
     ) {
+        userInitiatedDisconnect = false
+        cancelWirelessAutoReconnect()
         stopDemo() // a real connection (incl. wireless auto-reconnect) takes over the decoder
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -1461,16 +1479,67 @@ class MainActivity : AppCompatActivity() {
                 // would otherwise run AFTER the receive loop exits, i.e. AFTER
                 // disconnect, incorrectly transitioning back to CONNECTED.
             } catch (e: StreamClient.WirelessConnectError) {
-                runOnUiThread {
-                    wirelessController.onConnectError(e)
+                if (e is StreamClient.WirelessConnectError.NetworkUnreachable &&
+                    WirelessReconnectPolicy.shouldAutoReconnect(
+                        isWireless = prefs.connectionMode == ConnectionMode.WIRELESS,
+                        userInitiatedDisconnect = userInitiatedDisconnect,
+                        hasPairedHost = pairedHostStorage.load() != null,
+                        isActivityDestroyed = isDestroyed || isFinishing,
+                    )
+                ) {
+                    runOnUiThread { scheduleWirelessAutoReconnect() }
+                } else {
+                    runOnUiThread {
+                        wirelessController.onConnectError(e)
+                    }
                 }
             } catch (e: Exception) {
                 log("Wireless connect failed: ${e.message}")
-                runOnUiThread {
-                    wirelessController.onConnectError(StreamClient.WirelessConnectError.NetworkUnreachable)
+                if (WirelessReconnectPolicy.shouldAutoReconnect(
+                        isWireless = prefs.connectionMode == ConnectionMode.WIRELESS,
+                        userInitiatedDisconnect = userInitiatedDisconnect,
+                        hasPairedHost = pairedHostStorage.load() != null,
+                        isActivityDestroyed = isDestroyed || isFinishing,
+                    )
+                ) {
+                    runOnUiThread { scheduleWirelessAutoReconnect() }
+                } else {
+                    runOnUiThread {
+                        wirelessController.onConnectError(StreamClient.WirelessConnectError.NetworkUnreachable)
+                    }
                 }
             }
         }
+    }
+
+    private fun cancelWirelessAutoReconnect() {
+        wirelessReconnectJob?.cancel()
+        wirelessReconnectJob = null
+    }
+
+    private fun scheduleWirelessAutoReconnect() {
+        if (wirelessReconnectJob?.isActive == true) return
+        val entry = pairedHostStorage.load() ?: return
+        wirelessReconnectAttempt += 1
+        val attempt = wirelessReconnectAttempt
+        val delayMs = WirelessReconnectPolicy.delayMsForAttempt(attempt)
+        wirelessController.showReconnecting(entry.macName, attempt)
+        wirelessReconnectJob =
+            lifecycleScope.launch {
+                kotlinx.coroutines.delay(delayMs)
+                if (!WirelessReconnectPolicy.shouldAutoReconnect(
+                        isWireless = prefs.connectionMode == ConnectionMode.WIRELESS,
+                        userInitiatedDisconnect = userInitiatedDisconnect,
+                        hasPairedHost = pairedHostStorage.load() != null,
+                        isActivityDestroyed = isDestroyed || isFinishing,
+                    )
+                ) {
+                    return@launch
+                }
+                val latest = pairedHostStorage.load() ?: return@launch
+                val deviceName = WirelessTabController.defaultDeviceName(applicationContext)
+                connectWireless(latest.host, latest.port, latest.token, deviceName, latest.macName)
+            }
     }
 
     private fun connect(
@@ -1629,6 +1698,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun disconnect() {
+        userInitiatedDisconnect = true
+        wirelessReconnectAttempt = 0
+        cancelWirelessAutoReconnect()
         stopPingTimer()
         streamClient?.disconnect()
         // Reset display config so next connect defers decoder init until config arrives

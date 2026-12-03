@@ -197,6 +197,13 @@ class WirelessTabController(
         }
     }
 
+    fun showReconnecting(
+        macName: String,
+        attempt: Int,
+    ) {
+        showConnecting("Reconnecting to $macName…", "Attempt #$attempt")
+    }
+
     private fun showConnecting(
         title: String,
         subtitle: String,
