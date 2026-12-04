@@ -1302,6 +1302,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 if (connected) {
                     startPingTimer()
+                    allowOverKeyguard(true)
                     stopChecklistUpdates()
                     enableFullscreenMode()
                     binding.settingsPanel.visibility = View.GONE
@@ -1322,6 +1323,8 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     stopPingTimer()
                     hideCursorOverlay()
+                    setHostIdle(false)
+                    allowOverKeyguard(false)
                     disableFullscreenMode()
                     resetOrientationToSensor()
                     binding.settingsPanel.visibility = View.VISIBLE
@@ -1583,6 +1586,7 @@ class MainActivity : AppCompatActivity() {
                         if (connected) {
                             // Start periodic ping for latency measurement
                             startPingTimer()
+                            allowOverKeyguard(true)
 
                             // Stop checklist updates when connected (prevents socket conflicts)
                             stopChecklistUpdates()
@@ -1598,6 +1602,8 @@ class MainActivity : AppCompatActivity() {
                             // Stop ping timer
                             stopPingTimer()
                             hideCursorOverlay()
+                            setHostIdle(false)
+                            allowOverKeyguard(false)
 
                             // Exit fullscreen mode when disconnected
                             disableFullscreenMode()
@@ -1735,6 +1741,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun attachCursorCallbacks() {
+        streamClient?.onHostIdle = { idle -> runOnUiThread { setHostIdle(idle) } }
         streamClient?.onCursorPosition = { x, y, visible ->
             cursorX = x
             cursorY = y
@@ -1833,6 +1840,42 @@ class MainActivity : AppCompatActivity() {
         cursor.translationX = px - hotX
         cursor.translationY = py - hotY
         if (cursor.visibility != View.VISIBLE) cursor.visibility = View.VISIBLE
+    }
+
+    /**
+     * UI thread. While nobody is at the Mac, cover everything in black (AMOLED pixels off)
+     * and let the tablet's own screen timeout turn the panel off. Back to the stream, awake,
+     * when the Mac is in use again.
+     */
+    private fun setHostIdle(idle: Boolean) {
+        if (idle) {
+            binding.idleCover.visibility = View.VISIBLE
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            binding.idleCover.visibility = View.GONE
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            wakeScreen()
+        }
+    }
+
+    /** Turn the panel back on if it timed out while the Mac was idle. */
+    @Suppress("DEPRECATION") // No replacement can wake the screen from a running app.
+    private fun wakeScreen() {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (powerManager.isInteractive) return
+        powerManager
+            .newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "SideScreen::HostActive",
+            ).acquire(3_000L)
+    }
+
+    /** While streaming, the stream may show over the tablet's lock screen, like a monitor. */
+    private fun allowOverKeyguard(allow: Boolean) {
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(allow)
+            setTurnScreenOn(allow)
+        }
     }
 
     private fun hideCursorOverlay() {

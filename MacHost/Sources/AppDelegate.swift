@@ -51,6 +51,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var virtualDisplayManager: VirtualDisplayManager?
     /// Sends the cursor to clients that draw it themselves (type 19).
     let cursorTracker = CursorTracker()
+    /// Locked / screen saver / displays asleep → the tablet goes dark and the
+    /// displays may sleep.
+    let hostActivity = HostActivityMonitor()
     /// True while the connected client draws the cursor: captures built
     /// during that time (profile switch, rebuild) must leave it out too.
     private var cursorOverlayActive = false
@@ -84,6 +87,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("✅ App launched")
+
+        hostActivity.onChange = { [weak self] idle in
+            self?.streamingServer?.setHostIdle(idle)
+            self?.screenCapture?.setDisplaySleepAllowed(idle)
+        }
+        hostActivity.start()
 
         // Create menu bar item
         setupMenuBar()
@@ -648,6 +657,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.screenCapture?.requestKeyframeOrReplayCachedFrame(force: force)
             }
 
+            streamingServer?.setHostIdle(hostActivity.isIdle)
+
             // Network queue: flip the capture first, so the very next frame
             // already matches what the client will draw.
             streamingServer?.onCursorOverlayChanged = { [weak self] active in
@@ -788,6 +799,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             gamingBoost: settings.gamingBoost,
             frameRate: settings.effectiveRefreshRate
         )
+        if hostActivity.isIdle { screenCapture?.setDisplaySleepAllowed(true) }
     }
 
     // MARK: - Per-tablet profiles

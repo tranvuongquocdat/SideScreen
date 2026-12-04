@@ -51,6 +51,13 @@ private enum WireMessage {
     /// hotspot x, y (UInt16 BE, 0…65535 of the image), Int32 BE length, PNG.
     /// Sent ONLY to clients that sent type 19.
     static let cursorImage: UInt8 = 21
+    /// Server→client, 1-byte payload: 1 = nobody is at the Mac (locked,
+    /// screen saver, displays asleep), 0 = active again. Sent ONLY to clients
+    /// that sent type 23.
+    static let hostIdle: UInt8 = 22
+    /// Client→server, payload-free, sent before type 8: "tell me when the Mac
+    /// is idle so I can go dark."
+    static let clientSupportsHostIdle: UInt8 = 23
 }
 
 private extension String {
@@ -265,6 +272,10 @@ class StreamingServer {
     private var clientSupportsDesktopGeometry = false
     /// Set when the client opts in via type 19: it draws the cursor locally.
     private var clientSupportsCursorOverlay = false
+    /// Set when the client opts in via type 23: it wants host idle changes.
+    private var clientSupportsHostIdle = false
+    /// Latest host idle state, replayed to each client that opts in.
+    private var hostIsIdle = false
     /// Called on the network queue whenever the ready client's cursor mode
     /// changes: true = the client draws the cursor (keep it out of the video).
     var onCursorOverlayChanged: ((Bool) -> Void)?
@@ -389,6 +400,7 @@ class StreamingServer {
         clientDecodeLimitTable = nil
         clientSupportsDesktopGeometry = false
         clientSupportsCursorOverlay = false
+        clientSupportsHostIdle = false
         clientIdentity = nil
         handshakeDeviceName = nil
         startupPrepared = false
@@ -487,6 +499,7 @@ class StreamingServer {
         connectionReady = true
         debugLog("Connection ready for frames (metadata=\(clientSupportsFrameMetadata ? "on" : "off"), codec=\(codec), cursorOverlay=\(clientSupportsCursorOverlay ? "on" : "off"))")
         onCursorOverlayChanged?(clientSupportsCursorOverlay)
+        if hostIsIdle { sendHostIdle(on: conn) }
         onClientConnected?()
     }
 
@@ -902,6 +915,15 @@ class StreamingServer {
                     if connectionReady { onCursorOverlayChanged?(true) }
                 }
 
+            case WireMessage.clientSupportsHostIdle:
+                // Payload-free opt-in, sent BEFORE type 8 like the others.
+                consumeInputBytes(1)
+                if !clientSupportsHostIdle {
+                    clientSupportsHostIdle = true
+                    debugLog("Client goes dark while the Mac is idle")
+                    if connectionReady && hostIsIdle { sendHostIdle(on: connection) }
+                }
+
             case WireMessage.clientIdentity:
                 // Type + DeviceIdentityCodec payload (32-byte UUID, count
                 // byte, 2×count name bytes; all high-bit). Sent BEFORE type 8
@@ -1008,6 +1030,25 @@ class StreamingServer {
             let sendAge = DispatchTime.now().uptimeNanoseconds - timestamp
             self.updateStats(bytes: data.count, frameAgeNs: sendAge)
         }
+    }
+
+    // MARK: - Host idle (types 22/23)
+
+    /// Record whether anyone is at the Mac and tell an opted-in client.
+    func setHostIdle(_ idle: Bool) {
+        networkQueue.async { [weak self] in
+            guard let self, self.hostIsIdle != idle else { return }
+            self.hostIsIdle = idle
+            if let connection = self.connection, self.connectionReady {
+                self.sendHostIdle(on: connection)
+            }
+        }
+    }
+
+    /// Network queue only.
+    private func sendHostIdle(on conn: NWConnection) {
+        guard clientSupportsHostIdle, !isStopped else { return }
+        conn.send(content: Data([WireMessage.hostIdle, hostIsIdle ? 1 : 0]), completion: .contentProcessed { _ in })
     }
 
     // MARK: - Cursor overlay (types 20/21)

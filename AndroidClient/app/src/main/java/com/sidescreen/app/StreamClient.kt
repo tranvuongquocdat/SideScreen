@@ -47,6 +47,9 @@ class StreamClient(
     /** Cursor image; size as fractions of the display, hotspot as fractions of the image. */
     var onCursorImage: ((Bitmap, Float, Float, Float, Float) -> Unit)? = null
 
+    /** Nobody is at the Mac (locked, screen saver, displays asleep) / back again. */
+    var onHostIdle: ((Boolean) -> Unit)? = null
+
     /** Invoked when the server confirms the stream codec (true = HEVC). */
     var onCodecSelected: ((Boolean) -> Unit)? = null
 
@@ -144,6 +147,7 @@ class StreamClient(
                 advertiseDesktopGeometrySupport() // Likewise
                 advertiseIdentity() // Likewise: the Mac picks this tablet's profile when type 8 lands
                 advertiseCursorOverlaySupport() // Likewise: the Mac decides cursor-in-video at startup
+                advertiseHostIdleSupport() // Likewise
                 advertiseFrameMetadataSupport()
                 isConnected = true
                 lastKeyframeReceivedNs = 0L
@@ -371,6 +375,7 @@ class StreamClient(
                 advertiseDesktopGeometrySupport() // Likewise
                 advertiseIdentity() // Likewise: the Mac picks this tablet's profile when type 8 lands
                 advertiseCursorOverlaySupport() // Likewise: the Mac decides cursor-in-video at startup
+                advertiseHostIdleSupport() // Likewise
                 advertiseFrameMetadataSupport()
                 isConnected = true
                 diagLog("Wireless connected to $host:$port")
@@ -415,6 +420,15 @@ class StreamClient(
             out.writeByte(MESSAGE_CLIENT_SUPPORTS_CURSOR_OVERLAY)
             out.flush()
             diagLog("Advertised cursor-overlay support")
+        }
+    }
+
+    /** Type 23: ask to be told when nobody is at the Mac (type 22), to go dark meanwhile. */
+    private fun advertiseHostIdleSupport() {
+        outputStream?.let { out ->
+            out.writeByte(MESSAGE_CLIENT_SUPPORTS_HOST_IDLE)
+            out.flush()
+            diagLog("Advertised host-idle support")
         }
     }
 
@@ -578,6 +592,12 @@ class StreamClient(
                             } else {
                                 diagLog("Cursor image failed to decode ($length bytes)")
                             }
+                        }
+
+                        MESSAGE_HOST_IDLE -> {
+                            val idle = input.readUnsignedByte() != 0
+                            diagLog("Host ${if (idle) "idle" else "active"}")
+                            onHostIdle?.invoke(idle)
                         }
 
                         MESSAGE_CODEC_SELECTED -> {
@@ -845,6 +865,8 @@ class StreamClient(
         private const val MESSAGE_CLIENT_SUPPORTS_CURSOR_OVERLAY = 19
         private const val MESSAGE_CURSOR_POSITION = 20
         private const val MESSAGE_CURSOR_IMAGE = 21
+        private const val MESSAGE_HOST_IDLE = 22
+        private const val MESSAGE_CLIENT_SUPPORTS_HOST_IDLE = 23
         private const val MAX_CURSOR_IMAGE_SIZE = 1024 * 1024
         private const val FRAME_FLAG_KEYFRAME = 1
         private const val KEYFRAME_REQUEST_FLAG_FORCE = 1

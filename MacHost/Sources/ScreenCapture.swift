@@ -722,6 +722,16 @@ class ScreenCapture {
     /// sleep/wake transition; the wake observers above cover what it cannot
     /// (manual/forced sleep, lid close, display reconnects). Released in
     /// stopStreaming.
+    /// While nobody is at the Mac, drop the stay-awake assertion so the
+    /// displays (and the tablet, which follows the host idle state) can sleep.
+    func setDisplaySleepAllowed(_ allowed: Bool) {
+        if allowed {
+            releaseDisplaySleepAssertion()
+        } else if isStreaming {
+            createDisplaySleepAssertion()
+        }
+    }
+
     private func createDisplaySleepAssertion() {
         guard !hasDisplaySleepAssertion else { return }
         let reason = "Side Screen is streaming to an external tablet display" as CFString
