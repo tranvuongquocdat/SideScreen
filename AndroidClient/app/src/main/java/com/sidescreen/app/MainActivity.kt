@@ -1957,6 +1957,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!isConnected && !demoActive && prefs.connectionMode == ConnectionMode.USB) startChecklistUpdates()
+    }
+
+    /**
+     * A hidden screen must not probe the Mac: every checklist probe is a new connection, and the
+     * Mac replaces its streaming client with it. A stray background copy of this activity used
+     * to cut a live stream every two seconds that way.
+     */
+    override fun onStop() {
+        super.onStop()
+        stopChecklistUpdates()
+    }
+
     override fun onResume() {
         super.onResume()
         // Only nudge about updates while idle — never over a live stream or the demo.
