@@ -40,6 +40,24 @@ private enum WireMessage {
     /// BEFORE type 8, so the host knows which profile to apply before the
     /// display config goes out.
     static let clientIdentity: UInt8 = 18
+    /// Client→server, payload-free: "I draw the cursor myself — send me its
+    /// position and image, and leave it out of the video." Sent BEFORE type 8.
+    static let clientSupportsCursorOverlay: UInt8 = 19
+    /// Server→client, 5-byte payload: x, y (UInt16 BE, 0…65535 across the
+    /// virtual display) and a flags byte (bit 0 = visible). Sent ONLY to
+    /// clients that sent type 19.
+    static let cursorPosition: UInt8 = 20
+    /// Server→client: width, height (UInt16 BE, 0…65535 of the display),
+    /// hotspot x, y (UInt16 BE, 0…65535 of the image), Int32 BE length, PNG.
+    /// Sent ONLY to clients that sent type 19.
+    static let cursorImage: UInt8 = 21
+    /// Server→client, 1-byte payload: 1 = nobody is at the Mac (locked,
+    /// screen saver, displays asleep), 0 = active again. Sent ONLY to clients
+    /// that sent type 23.
+    static let hostIdle: UInt8 = 22
+    /// Client→server, payload-free, sent before type 8: "tell me when the Mac
+    /// is idle so I can go dark."
+    static let clientSupportsHostIdle: UInt8 = 23
 }
 
 private extension String {
@@ -252,6 +270,15 @@ class StreamingServer {
     private(set) var clientDecodeLimitTable: [Int: (width: Int, height: Int)]?
     /// Set when the client opts in via type 12. Gates desktopGeometry sends.
     private var clientSupportsDesktopGeometry = false
+    /// Set when the client opts in via type 19: it draws the cursor locally.
+    private var clientSupportsCursorOverlay = false
+    /// Set when the client opts in via type 23: it wants host idle changes.
+    private var clientSupportsHostIdle = false
+    /// Latest host idle state, replayed to each client that opts in.
+    private var hostIsIdle = false
+    /// Called on the network queue whenever the ready client's cursor mode
+    /// changes: true = the client draws the cursor (keep it out of the video).
+    var onCursorOverlayChanged: ((Bool) -> Void)?
     /// Type 18 identity of the connected client, if it sent one.
     private var clientIdentity: DeviceIdentity?
     /// Name from the wireless auth handshake (nil over USB).
@@ -363,12 +390,17 @@ class StreamingServer {
             oldConnection.cancel()
         }
 
+        if clientSupportsCursorOverlay && connectionReady {
+            onCursorOverlayChanged?(false)
+        }
         connectionReady = false
         clientSupportsFrameMetadata = false
         clientIsAvcOnly = false
         clientDecodeLimits = nil
         clientDecodeLimitTable = nil
         clientSupportsDesktopGeometry = false
+        clientSupportsCursorOverlay = false
+        clientSupportsHostIdle = false
         clientIdentity = nil
         handshakeDeviceName = nil
         startupPrepared = false
@@ -385,9 +417,11 @@ class StreamingServer {
                 self?.onConnectionReady(newConnection)
             case .failed(let error):
                 debugLog("Connection failed: \(error)")
+                self?.dropCursorOverlay(for: newConnection)
                 self?.onClientDisconnected?()
             case .cancelled:
                 debugLog("Connection cancelled")
+                self?.dropCursorOverlay(for: newConnection)
                 self?.onClientDisconnected?()
             default:
                 break
@@ -395,6 +429,14 @@ class StreamingServer {
         }
 
         connection?.start(queue: networkQueue)
+    }
+
+    /// The current client went away: the cursor goes back into the video.
+    /// Ignores stale callbacks from a connection that was already replaced.
+    private func dropCursorOverlay(for conn: NWConnection) {
+        guard connection === conn, clientSupportsCursorOverlay, connectionReady else { return }
+        clientSupportsCursorOverlay = false
+        onCursorOverlayChanged?(false)
     }
 
     private func onConnectionReady(_ conn: NWConnection) {
@@ -455,7 +497,9 @@ class StreamingServer {
         debugLog("Client connected - sending display config first")
         sendDisplaySize()
         connectionReady = true
-        debugLog("Connection ready for frames (metadata=\(clientSupportsFrameMetadata ? "on" : "off"), codec=\(codec))")
+        debugLog("Connection ready for frames (metadata=\(clientSupportsFrameMetadata ? "on" : "off"), codec=\(codec), cursorOverlay=\(clientSupportsCursorOverlay ? "on" : "off"))")
+        onCursorOverlayChanged?(clientSupportsCursorOverlay)
+        if hostIsIdle { sendHostIdle(on: conn) }
         onClientConnected?()
     }
 
@@ -861,6 +905,25 @@ class StreamingServer {
                     if connectionReady { sendDesktopGeometry() }
                 }
 
+            case WireMessage.clientSupportsCursorOverlay:
+                // Payload-free opt-in, sent BEFORE type 8 like the others, so
+                // it is known when finishProtocolStartup announces the mode.
+                consumeInputBytes(1)
+                if !clientSupportsCursorOverlay {
+                    clientSupportsCursorOverlay = true
+                    debugLog("Client draws the cursor locally")
+                    if connectionReady { onCursorOverlayChanged?(true) }
+                }
+
+            case WireMessage.clientSupportsHostIdle:
+                // Payload-free opt-in, sent BEFORE type 8 like the others.
+                consumeInputBytes(1)
+                if !clientSupportsHostIdle {
+                    clientSupportsHostIdle = true
+                    debugLog("Client goes dark while the Mac is idle")
+                    if connectionReady && hostIsIdle { sendHostIdle(on: connection) }
+                }
+
             case WireMessage.clientIdentity:
                 // Type + DeviceIdentityCodec payload (32-byte UUID, count
                 // byte, 2×count name bytes; all high-bit). Sent BEFORE type 8
@@ -966,6 +1029,60 @@ class StreamingServer {
             // Track frame age at send time for pipeline profiling
             let sendAge = DispatchTime.now().uptimeNanoseconds - timestamp
             self.updateStats(bytes: data.count, frameAgeNs: sendAge)
+        }
+    }
+
+    // MARK: - Host idle (types 22/23)
+
+    /// Record whether anyone is at the Mac and tell an opted-in client.
+    func setHostIdle(_ idle: Bool) {
+        networkQueue.async { [weak self] in
+            guard let self, self.hostIsIdle != idle else { return }
+            self.hostIsIdle = idle
+            if let connection = self.connection, self.connectionReady {
+                self.sendHostIdle(on: connection)
+            }
+        }
+    }
+
+    /// Network queue only.
+    private func sendHostIdle(on conn: NWConnection) {
+        guard clientSupportsHostIdle, !isStopped else { return }
+        conn.send(content: Data([WireMessage.hostIdle, hostIsIdle ? 1 : 0]), completion: .contentProcessed { _ in })
+    }
+
+    // MARK: - Cursor overlay (types 20/21)
+
+    /// Position in 0…65535 across the virtual display. No-op unless the
+    /// ready client opted in via type 19.
+    func sendCursorPosition(x: UInt16, y: UInt16, visible: Bool) {
+        networkQueue.async { [weak self] in
+            guard let self, let connection = self.connection, !self.isStopped,
+                  self.connectionReady, self.clientSupportsCursorOverlay else { return }
+            var packet = Data(capacity: 6)
+            packet.append(WireMessage.cursorPosition)
+            packet.append(UInt8(x >> 8)); packet.append(UInt8(x & 0xFF))
+            packet.append(UInt8(y >> 8)); packet.append(UInt8(y & 0xFF))
+            packet.append(visible ? 1 : 0)
+            connection.send(content: packet, completion: .contentProcessed { _ in })
+        }
+    }
+
+    /// Cursor image as PNG. Sizes are fractions (0…65535) of the display;
+    /// the hotspot is a fraction of the image. No-op unless opted in.
+    func sendCursorImage(png: Data, width: UInt16, height: UInt16, hotX: UInt16, hotY: UInt16) {
+        networkQueue.async { [weak self] in
+            guard let self, let connection = self.connection, !self.isStopped,
+                  self.connectionReady, self.clientSupportsCursorOverlay else { return }
+            var packet = Data(capacity: png.count + 13)
+            packet.append(WireMessage.cursorImage)
+            for v in [width, height, hotX, hotY] {
+                packet.append(UInt8(v >> 8)); packet.append(UInt8(v & 0xFF))
+            }
+            var length = Int32(png.count).bigEndian
+            withUnsafeBytes(of: &length) { packet.append(contentsOf: $0) }
+            packet.append(png)
+            connection.send(content: packet, completion: .contentProcessed { _ in })
         }
     }
 

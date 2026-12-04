@@ -26,6 +26,19 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
+    <!-- Mac cursor, drawn locally from its own low-latency channel -->
+    <ImageView
+        android:id="@+id/cursorOverlay"
+        android:layout_width="1px"
+        android:layout_height="1px"
+        android:visibility="gone"
+        android:clickable="false"
+        android:focusable="false"
+        android:importantForAccessibility="no"
+        android:scaleType="fitXY"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintStart_toStartOf="parent" />
+
     <!-- Modern Floating Status Bar (Top) -->
     <androidx.cardview.widget.CardView
         android:id="@+id/statusBar"
@@ -856,5 +869,22 @@
         android:layout_width="0dp"
         android:layout_height="0dp"
         android:visibility="gone" />
+
+    <!-- Shown while nobody is at the Mac: black pixels are off on AMOLED, and the
+         screen is allowed to time out. Swallows touches meanwhile. -->
+    <View
+        android:id="@+id/idleCover"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="#000000"
+        android:clickable="true"
+        android:focusable="false"
+        android:elevation="100dp"
+        android:importantForAccessibility="no"
+        android:visibility="gone"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>

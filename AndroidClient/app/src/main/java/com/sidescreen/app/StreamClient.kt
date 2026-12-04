@@ -1,6 +1,8 @@
 package com.sidescreen.app
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaFormat
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -38,6 +40,15 @@ class StreamClient(
     /** Logical desktop size behind the stream. Display only; never size the decoder from it. */
     var onDesktopSize: ((Int, Int) -> Unit)? = null
     var onStats: ((Double, Double) -> Unit)? = null
+
+    /** Cursor position as fractions of the display, and whether it is on this display. */
+    var onCursorPosition: ((Float, Float, Boolean) -> Unit)? = null
+
+    /** Cursor image; size as fractions of the display, hotspot as fractions of the image. */
+    var onCursorImage: ((Bitmap, Float, Float, Float, Float) -> Unit)? = null
+
+    /** Nobody is at the Mac (locked, screen saver, displays asleep) / back again. */
+    var onHostIdle: ((Boolean) -> Unit)? = null
 
     /** Invoked when the server confirms the stream codec (true = HEVC). */
     var onCodecSelected: ((Boolean) -> Unit)? = null
@@ -126,7 +137,7 @@ class StreamClient(
                     Socket(host, port).apply {
                         tcpNoDelay = true
                     }
-                inputStream = DataInputStream(java.io.BufferedInputStream(socket?.getInputStream(), 65536))
+                inputStream = socket?.let(::bufferedInput)
                 outputStream = java.io.DataOutputStream(socket?.getOutputStream())
                 streamCodecIsHevc = true
                 codecNegotiated = false
@@ -135,6 +146,8 @@ class StreamClient(
                 advertiseDecoderLimits() // Also before type 8, for the same reason
                 advertiseDesktopGeometrySupport() // Likewise
                 advertiseIdentity() // Likewise: the Mac picks this tablet's profile when type 8 lands
+                advertiseCursorOverlaySupport() // Likewise: the Mac decides cursor-in-video at startup
+                advertiseHostIdleSupport() // Likewise
                 advertiseFrameMetadataSupport()
                 isConnected = true
                 lastKeyframeReceivedNs = 0L
@@ -352,7 +365,7 @@ class StreamClient(
         when (status) {
             AuthHandshake.ResponseStatus.OK -> {
                 socket = s
-                inputStream = DataInputStream(java.io.BufferedInputStream(s.getInputStream(), 65536))
+                inputStream = bufferedInput(s)
                 outputStream = java.io.DataOutputStream(s.getOutputStream())
                 streamCodecIsHevc = true
                 codecNegotiated = false
@@ -361,6 +374,8 @@ class StreamClient(
                 advertiseDecoderLimits() // Also before type 8, for the same reason
                 advertiseDesktopGeometrySupport() // Likewise
                 advertiseIdentity() // Likewise: the Mac picks this tablet's profile when type 8 lands
+                advertiseCursorOverlaySupport() // Likewise: the Mac decides cursor-in-video at startup
+                advertiseHostIdleSupport() // Likewise
                 advertiseFrameMetadataSupport()
                 isConnected = true
                 diagLog("Wireless connected to $host:$port")
@@ -384,11 +399,36 @@ class StreamClient(
         }
     }
 
+    /** Buffered reader that also acks every read at once (see QuickAckInputStream). */
+    private fun bufferedInput(s: Socket) =
+        DataInputStream(java.io.BufferedInputStream(QuickAckInputStream(s.getInputStream(), s), 65536))
+
     private fun advertiseDesktopGeometrySupport() {
         outputStream?.let { out ->
             out.writeByte(MESSAGE_CLIENT_SUPPORTS_DESKTOP_GEOMETRY)
             out.flush()
             diagLog("Advertised desktop-geometry support")
+        }
+    }
+
+    /**
+     * Type 19: this client draws the cursor itself from types 20/21, so the Mac keeps it out
+     * of the video and the pointer skips the encode/decode path. Macs that predate it skip it.
+     */
+    private fun advertiseCursorOverlaySupport() {
+        outputStream?.let { out ->
+            out.writeByte(MESSAGE_CLIENT_SUPPORTS_CURSOR_OVERLAY)
+            out.flush()
+            diagLog("Advertised cursor-overlay support")
+        }
+    }
+
+    /** Type 23: ask to be told when nobody is at the Mac (type 22), to go dark meanwhile. */
+    private fun advertiseHostIdleSupport() {
+        outputStream?.let { out ->
+            out.writeByte(MESSAGE_CLIENT_SUPPORTS_HOST_IDLE)
+            out.flush()
+            diagLog("Advertised host-idle support")
         }
     }
 
@@ -526,6 +566,38 @@ class StreamClient(
                             val dh = input.readInt()
                             diagLog("Desktop geometry: ${dw}x$dh")
                             onDesktopSize?.invoke(dw, dh)
+                        }
+
+                        MESSAGE_CURSOR_POSITION -> {
+                            val x = input.readUnsignedShort() / 65535f
+                            val y = input.readUnsignedShort() / 65535f
+                            val flags = input.readUnsignedByte()
+                            onCursorPosition?.invoke(x, y, (flags and 1) != 0)
+                        }
+
+                        MESSAGE_CURSOR_IMAGE -> {
+                            val w = input.readUnsignedShort() / 65535f
+                            val h = input.readUnsignedShort() / 65535f
+                            val hotX = input.readUnsignedShort() / 65535f
+                            val hotY = input.readUnsignedShort() / 65535f
+                            val length = input.readInt()
+                            if (length <= 0 || length > MAX_CURSOR_IMAGE_SIZE) {
+                                throw IOException("Invalid cursor image size: $length")
+                            }
+                            val png = ByteArray(length)
+                            input.readFully(png)
+                            val bitmap = BitmapFactory.decodeByteArray(png, 0, length)
+                            if (bitmap != null) {
+                                onCursorImage?.invoke(bitmap, w, h, hotX, hotY)
+                            } else {
+                                diagLog("Cursor image failed to decode ($length bytes)")
+                            }
+                        }
+
+                        MESSAGE_HOST_IDLE -> {
+                            val idle = input.readUnsignedByte() != 0
+                            diagLog("Host ${if (idle) "idle" else "active"}")
+                            onHostIdle?.invoke(idle)
                         }
 
                         MESSAGE_CODEC_SELECTED -> {
@@ -790,6 +862,12 @@ class StreamClient(
         private const val MESSAGE_DESKTOP_GEOMETRY = 13
         private const val MESSAGE_CLIENT_DECODER_LIMIT_TABLE = 14
         private const val MESSAGE_CLIENT_IDENTITY = 18 // 15–17 reserved
+        private const val MESSAGE_CLIENT_SUPPORTS_CURSOR_OVERLAY = 19
+        private const val MESSAGE_CURSOR_POSITION = 20
+        private const val MESSAGE_CURSOR_IMAGE = 21
+        private const val MESSAGE_HOST_IDLE = 22
+        private const val MESSAGE_CLIENT_SUPPORTS_HOST_IDLE = 23
+        private const val MAX_CURSOR_IMAGE_SIZE = 1024 * 1024
         private const val FRAME_FLAG_KEYFRAME = 1
         private const val KEYFRAME_REQUEST_FLAG_FORCE = 1
 
