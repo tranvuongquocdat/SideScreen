@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Mac: Restore Pointer Position.** A new option under General → Touch Control moves the mouse pointer back to where it was once a touch ends, so tapping the tablet no longer leaves the pointer there. After a flick it waits for momentum scrolling to stop. Off by default.
+
 ### Planned
 - mDNS auto-discovery for wireless mode
 - Audio streaming
