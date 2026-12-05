@@ -947,6 +947,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var initialPinchDistance: CGFloat = 0
     private var lastPinchDistance: CGFloat = 0
 
+    // Where the cursor was before the current touch, for Restore Pointer Position.
+    private var cursorHome: CGPoint?
+
     // Momentum scrolling
     private var momentumTimer: Timer?
     private var momentumVelocityX: CGFloat = 0
@@ -1008,6 +1011,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         touchStartTime = DispatchTime.now().uptimeNanoseconds
         touchLastMoveTime = touchStartTime
         gestureState = .pending
+
+        // Kept when a touch interrupts momentum, which has not restored yet.
+        if settings.restoreCursorPosition, cursorHome == nil {
+            cursorHome = CGEvent(source: nil)?.location
+        }
 
         // Move cursor to touch position (absolute)
         moveCursor(to: point)
@@ -1125,6 +1133,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         gestureState = .idle
+        // Momentum scroll events carry the touch point and would pull the
+        // cursor back; it restores once momentum stops.
+        if momentumTimer == nil { restoreCursor() }
     }
 
     // MARK: - 2-Finger Gestures
@@ -1181,6 +1192,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Reset 1-finger tracking so leftover moves don't trigger scroll
             touchStartPosition = .zero
             touchLastPosition = .zero
+            restoreCursor()
 
         default:
             break
@@ -1188,6 +1200,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Event Injection
+
+    private func restoreCursor() {
+        guard let home = cursorHome else { return }
+        cursorHome = nil
+        moveCursor(to: home)
+    }
 
     private func moveCursor(to point: CGPoint) {
         if let event = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
@@ -1298,6 +1316,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         if abs(momentumVelocityX) < minVelocity && abs(momentumVelocityY) < minVelocity {
             stopMomentumScroll()
+            restoreCursor()
             return
         }
 
