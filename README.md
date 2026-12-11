@@ -272,7 +272,9 @@ If Side Screen is useful to you, consider supporting development:
 
 ## License
 
-[MIT License](LICENSE) — free for personal and commercial use.
+[GNU General Public License v3.0](LICENSE). Side Screen is free to use, change and share. If you distribute it or something built on it, that has to be under the same license, with its source code.
+
+Versions up to and including 1.3.0 were released under the [MIT License](LICENSE-MIT), which keeps applying to those versions.
 
 ---
 

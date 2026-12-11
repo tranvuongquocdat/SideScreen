@@ -21,4 +21,4 @@ REQUIREMENTS
 • Android 8.0 or newer
 • For USB mode: a USB-C data cable. For wireless mode: both devices on the same Wi-Fi network
 
-Side Screen is open source under the MIT license. Report issues or contribute at github.com/tranvuongquocdat/SideScreen
+Side Screen is open source under the GPL-3.0 license. Report issues or contribute at github.com/tranvuongquocdat/SideScreen

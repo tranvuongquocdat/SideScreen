@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **License: GPL-3.0.** From here on Side Screen is released under the GNU General Public License v3.0. Versions up to and including 1.3.0 stay under the MIT License.
+
 ### Planned
 - mDNS auto-discovery for wireless mode
 - Audio streaming

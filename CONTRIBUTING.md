@@ -183,6 +183,10 @@ Closes #42
    - Link to related issue (if any)
    - Screenshots for UI changes
 
+### License of Contributions
+
+Side Screen is licensed under the GPL-3.0. By opening a pull request you agree that your contribution is provided under the [MIT License](LICENSE-MIT), so that it can be used in Side Screen and in SideScreen Pro.
+
 ### Review Process
 
 - Maintainers will review your PR
