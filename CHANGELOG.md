@@ -17,6 +17,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+<a id="1.3.0"></a>
+## [1.3.0] - 2026-12-11 — Wi-Fi through a VPN
+
+### Added
+- **Wi-Fi works through a VPN.** With Tailscale or a similar VPN on both the Mac and the tablet, the tablet connects from another network, or on a Wi-Fi that keeps devices apart. The pairing QR now carries the Mac's VPN address next to its Wi-Fi address and the tablet uses the one that answers, so scan the QR once more after updating. On the same Wi-Fi it still takes the direct path. How fast it is depends on the VPN: a relayed connection is slow.
+- **Mac: the VPN address is shown under the QR.**
+
+### Fixed
+- **Android: Wi-Fi with a VPN or ad blocker running on the tablet.** Apps such as AdGuard could keep the tablet from reaching a Mac on the same Wi-Fi.
+- **Android: "Connection check needs the latest Mac app" is gone** from the tablet's Settings.
+- **Mac: square app icon on macOS 15 and earlier.**
+- **Mac: the port under "Listening" reads 54321 instead of 54,321.**
+
+SideScreen Pro moves to 1.3.0 with the same changes.
+
+### Installation
+- **macOS**: SideScreen offers this update by itself. Otherwise download `SideScreen-1.3.0-mac-universal.dmg` below, open it and drag SideScreen to Applications.
+- **Homebrew**: `brew upgrade --cask sidescreen`
+- **Android**: update to 1.3.0 on [Google Play](https://play.google.com/store/apps/details?id=com.sidescreen.app). Devices without Google Play: `SideScreen-1.3.0-android.apk` below.
+- **SideScreen Pro**: offers the update by itself; otherwise `SideScreenPro-1.3.0-mac-universal.dmg` below. It needs a license key from [sidescreen.dev/pro.html](https://sidescreen.dev/pro.html).
+
+---
+
 <a id="1.2.1"></a>
 ## [1.2.1] - 2026-11-24 — New Settings window on the Mac
 

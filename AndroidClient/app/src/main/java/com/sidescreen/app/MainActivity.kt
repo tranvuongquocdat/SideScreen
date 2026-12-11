@@ -204,8 +204,8 @@ class MainActivity : AppCompatActivity() {
                     ),
                 storage = pairedHostStorage,
                 cameraPerm = cameraPerm,
-                onConnectRequested = { host, port, token, deviceName, macName ->
-                    connectWireless(host, port, token, deviceName, macName)
+                onConnectRequested = { host, port, token, deviceName, macName, altHosts ->
+                    connectWireless(host, port, token, deviceName, macName, altHosts)
                 },
                 onCodePairRequested = { showCodePairingDialog() },
             )
@@ -1270,7 +1270,8 @@ class MainActivity : AppCompatActivity() {
                         val entry = pairedHostStorage.load()
                         wirelessController.onConnectSuccess(
                             entry?.macName ?: "Mac",
-                            entry?.host ?: "—",
+                            // The address that answered, which is the VPN one away from home.
+                            streamClient?.connectedHost ?: entry?.host ?: "—",
                         )
                     }
                 } else {
@@ -1448,12 +1449,13 @@ class MainActivity : AppCompatActivity() {
         token: ByteArray,
         deviceName: String,
         macName: String,
+        altHosts: List<String> = emptyList(),
     ) {
         stopDemo() // a real connection (incl. wireless auto-reconnect) takes over the decoder
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 log("Connecting wirelessly to $host:$port...")
-                streamClient = StreamClient(host, port, applicationContext)
+                streamClient = StreamClient(host, port, applicationContext, altHosts)
                 setupStreamClientCallbacks()
                 streamClient?.connectWireless(token, deviceName)
                 // NOTE: onConnectSuccess is fired from the onConnectionStatus(true)

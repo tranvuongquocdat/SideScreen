@@ -26,6 +26,7 @@ class WirelessTabController(
         token: ByteArray,
         deviceName: String,
         macName: String,
+        altHosts: List<String>,
     ) -> Unit,
     /** Code pairing (issue #35): open the "enter code" dialog. */
     private val onCodePairRequested: () -> Unit,
@@ -82,7 +83,7 @@ class WirelessTabController(
                     transition(State.FIRST_TIME)
                     return@setOnClickListener
                 }
-            showConnecting("Reconnecting to ${entry.macName}", "${entry.host}:${entry.port}")
+            showConnecting("Reconnecting to ${entry.macName}", entry.addressLabel)
             attemptAutoConnect(entry)
         }
     }
@@ -132,7 +133,7 @@ class WirelessTabController(
             else -> {
                 val entry = storage.load()!!
                 views.idleMacName.text = entry.macName
-                views.idleMacIp.text = "${entry.host}:${entry.port}"
+                views.idleMacIp.text = entry.addressLabel
                 transition(State.PAIRED_IDLE)
             }
         }
@@ -141,9 +142,10 @@ class WirelessTabController(
     fun onScanResult(url: String) {
         val parsed = PairingURL.parse(url) ?: return
         val deviceName = defaultDeviceName(activity)
-        storage.save(PairedHostStorage.Entry(parsed.host, parsed.port, parsed.token, parsed.macName))
-        showConnecting("Connecting to ${parsed.macName}", "${parsed.host}:${parsed.port}")
-        onConnectRequested(parsed.host, parsed.port, parsed.token, deviceName, parsed.macName)
+        val entry = PairedHostStorage.Entry(parsed.host, parsed.port, parsed.token, parsed.macName, parsed.altHosts)
+        storage.save(entry)
+        showConnecting("Connecting to ${parsed.macName}", entry.addressLabel)
+        onConnectRequested(parsed.host, parsed.port, parsed.token, deviceName, parsed.macName, parsed.altHosts)
     }
 
     /**
@@ -159,7 +161,7 @@ class WirelessTabController(
         val deviceName = defaultDeviceName(activity)
         storage.save(PairedHostStorage.Entry(host, port, token, macName))
         showConnecting("Connecting to $macName", "$host:$port")
-        onConnectRequested(host, port, token, deviceName, macName)
+        onConnectRequested(host, port, token, deviceName, macName, emptyList())
     }
 
     fun onConnectError(error: StreamClient.WirelessConnectError) {
@@ -169,9 +171,11 @@ class WirelessTabController(
                 views.repairTitle.text = "⚠ Couldn't reach Mac"
                 views.repairMessage.text =
                     if (cached != null) {
-                        "No response from ${cached.macName} at ${cached.host}:${cached.port}.\n\n" +
+                        "No response from ${cached.macName} at ${cached.addressLabel}.\n\n" +
                             "The Mac may have switched WiFi networks, changed its port, or is not " +
-                            "running. Open SideScreen on the Mac and scan the new QR to re-pair."
+                            "running. Open SideScreen on the Mac and scan the new QR to re-pair.\n\n" +
+                            "Using a VPN such as Tailscale? Tap \"Enter code instead\" and type the " +
+                            "Mac's VPN address."
                     } else {
                         "No response from your Mac. Make sure both devices are on the same WiFi " +
                             "and the Mac app is running, then scan the QR again."
@@ -244,7 +248,7 @@ class WirelessTabController(
 
     private fun attemptAutoConnect(entry: PairedHostStorage.Entry) {
         val deviceName = defaultDeviceName(activity)
-        onConnectRequested(entry.host, entry.port, entry.token, deviceName, entry.macName)
+        onConnectRequested(entry.host, entry.port, entry.token, deviceName, entry.macName, entry.altHosts)
     }
 
     companion object {
