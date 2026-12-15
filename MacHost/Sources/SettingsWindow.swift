@@ -368,6 +368,13 @@ struct SettingsView: View {
                               hint: "Which macOS API is currently capturing the virtual display. SCStream is the modern path; CGDisplayStream fallback activates if SCStream fails (e.g. on certain virtual display configs).")
                 }
 
+                if settings.wifiFallbackOpen {
+                    StatusRow(title: "No monitor",
+                              status: "USB and Wi‑Fi open",
+                              color: .green,
+                              hint: "No monitor is connected to this Mac, so already paired tablets may connect over Wi‑Fi as well as USB, whichever mode is selected.")
+                }
+
                 // Mode-aware contextual rows
                 Divider().padding(.vertical, 4)
                 if settings.connectionMode == .usb {
@@ -1062,6 +1069,21 @@ struct SettingsView: View {
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                 }
+            }
+        }
+
+        FrostedGroupBox(title: "Without a Monitor", icon: "display.trianglebadge.exclamationmark") {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Allow paired tablets over Wi‑Fi when no monitor is connected")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("USB keeps working too. Pair the tablet once in Wi‑Fi mode first; new tablets cannot pair this way.")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: $settings.wifiWithoutMonitor)
+                    .labelsHidden()
             }
         }
 
@@ -1769,8 +1791,14 @@ class DisplaySettings: ObservableObject {
     @Published var startupMode: ConnectionMode {
         didSet { save("startupMode", startupMode.rawValue) }
     }
+    /// With no monitor attached, accept paired tablets over Wi-Fi in any mode.
+    @Published var wifiWithoutMonitor: Bool {
+        didSet { save("wifiWithoutMonitor", wifiWithoutMonitor) }
+    }
 
     // Runtime state (not persisted)
+    /// The server is running with both ways in open because of wifiWithoutMonitor.
+    @Published var wifiFallbackOpen = false
     @Published var displayCreated = false
     @Published var clientConnected = false
     /// Device name of the wireless client currently streaming (nil when none).
@@ -1798,6 +1826,7 @@ class DisplaySettings: ObservableObject {
     @Published var captureMethod: String = "Initializing..."
 
     var onToggleServer: (() -> Void)?
+    var onResetToken: (() -> Void)?
 
     init() {
         self.resolution = defaults.string(forKey: keyPrefix + "resolution") ?? "1920x1200"
@@ -1819,6 +1848,7 @@ class DisplaySettings: ObservableObject {
         let modeRaw = defaults.string(forKey: keyPrefix + "connectionMode") ?? ConnectionMode.usb.rawValue
         self.connectionMode = ConnectionMode(rawValue: modeRaw) ?? .usb
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false
+        self.wifiWithoutMonitor = defaults.bool(forKey: keyPrefix + "wifiWithoutMonitor")
         let startupRaw = defaults.string(forKey: keyPrefix + "startupMode") ?? modeRaw
         self.startupMode = ConnectionMode(rawValue: startupRaw) ?? .usb
 
@@ -1926,7 +1956,8 @@ class DisplaySettings: ObservableObject {
     func resetToDefaults() {
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
                     "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical", "showAllResolutions",
-                    "customWidth", "customHeight", "touchEnabled", "autoStartStreamingOnLaunch", "startupMode"]
+                    "customWidth", "customHeight", "touchEnabled", "autoStartStreamingOnLaunch", "startupMode",
+                    "wifiWithoutMonitor"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
         }
@@ -1947,6 +1978,7 @@ class DisplaySettings: ObservableObject {
         touchEnabled = true
         autoStartStreamingOnLaunch = false
         startupMode = .usb
+        wifiWithoutMonitor = false
 
         print("Settings reset to defaults")
     }
@@ -2213,7 +2245,7 @@ struct WirelessSection: View {
         .alert("Reset Token?", isPresented: $showResetConfirm) {
             Button("Cancel", role: .cancel) { }
             Button("Reset", role: .destructive) {
-                _ = WirelessAuth.reset()
+                settings.onResetToken?()
                 pairedDeviceStore.clear()
                 refreshQR()
                 refreshPaired()

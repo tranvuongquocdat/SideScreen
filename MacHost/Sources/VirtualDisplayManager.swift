@@ -5,6 +5,9 @@ import CGVirtualDisplayBridge
 
 /// Manages virtual display creation and lifecycle using CGVirtualDisplay API
 class VirtualDisplayManager {
+    /// Marks our display, so MonitorDetector can tell it from a real one.
+    static let vendorID: UInt32 = 0xEEEE
+
     private var virtualDisplay: CGVirtualDisplay?
     private var displayDescriptor: CGVirtualDisplayDescriptor?
     private var displaySettings: CGVirtualDisplaySettings?
@@ -56,7 +59,7 @@ class VirtualDisplayManager {
         // Set vendor/product IDs
         // Use width * 10000 + height so (3840,2400) ≠ (2400,3840) — avoids portrait/landscape collision
         descriptor.productID = UInt32((physW * 10000 + physH) & 0xFFFFFFFF)
-        descriptor.vendorID = 0xEEEE
+        descriptor.vendorID = Self.vendorID
         descriptor.serialNum = 0x0001
 
         self.displayDescriptor = descriptor

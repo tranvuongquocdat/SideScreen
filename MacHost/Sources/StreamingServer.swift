@@ -175,7 +175,26 @@ final class ListenerStartupGate: @unchecked Sendable {
 class StreamingServer {
     private let port: UInt16
     private var listener: NWListener?
-    private var connection: NWConnection?
+    /// The admitted client, the only one frames go to and input is read from.
+    /// Set on networkQueue, read from the capture and main threads as well.
+    private var connection: NWConnection? {
+        get { connectionLock.withLockUnchecked { $0 } }
+        set { connectionLock.withLockUnchecked { $0 = newValue } }
+    }
+
+    private let connectionLock = OSAllocatedUnfairLock<NWConnection?>(uncheckedState: nil)
+    /// Accepted sockets that have not been admitted yet. They never touch the
+    /// running session: a port scan, a wrong token, a pairing exchange or the
+    /// tablet's reachability probe must not end someone's stream (#69, #70).
+    /// Oldest first; networkQueue only.
+    private var pendingConnections: [NWConnection] = []
+    /// A handshake takes milliseconds, so closing the oldest sockets past this
+    /// many stops idle ones from piling up without shutting a tablet out.
+    static let maxPendingNetworkConnections = 8
+    private static let admissionTimeout: DispatchTimeInterval = .seconds(10)
+    /// How long a USB peer may stay silent before it counts as an app too old
+    /// to announce itself. The tablet's reachability probe hangs up well before.
+    private static let silentClientGrace: DispatchTimeInterval = .seconds(1)
     var onClientConnected: (() -> Void)?
     var onClientDisconnected: (() -> Void)?
     /// Fired once per connection during protocol startup, BEFORE the display
@@ -192,9 +211,15 @@ class StreamingServer {
     var touchEnabled: Bool = true
 
     // Wireless auth: when non-nil, non-loopback connections must present this
-    // 32-byte token before being allowed to proceed. nil means wireless mode
-    // is inactive — non-loopback connections are rejected immediately.
-    var expectedAuthToken: Data?
+    // 32-byte token before being allowed to proceed. nil means Wi-Fi is
+    // switched off — non-loopback connections are rejected immediately.
+    // May change while running, and applies to handshakes already under way.
+    var expectedAuthToken: Data? {
+        get { authTokenLock.withLock { $0 } }
+        set { authTokenLock.withLock { $0 = newValue } }
+    }
+
+    private let authTokenLock = OSAllocatedUnfairLock<Data?>(initialState: nil)
     var onWirelessClientPaired: ((String) -> Void)?
 
     /// Asked once per connection, on the network queue, right before the
@@ -208,7 +233,7 @@ class StreamingServer {
     // Code pairing (issue #35): when non-nil, a pre-auth "SSPC" request
     // carrying this one-time code is answered with the real auth token, and
     // the client reconnects through the normal SSWA handshake. Only honored
-    // while wireless mode is active (expectedAuthToken != nil).
+    // while Wi-Fi connections are accepted (expectedAuthToken != nil).
     //
     // The code is written from the main thread (rotation) and read on
     // networkQueue (validation), so state lives behind a lock — and
@@ -369,11 +394,76 @@ class StreamingServer {
     }
 
     private func handleConnection(_ newConnection: NWConnection) {
+        guard !isStopped else {
+            newConnection.cancel()
+            return
+        }
         debugLog("New connection incoming...")
+        pendingConnections.append(newConnection)
+        let fromNetwork = pendingConnections.filter { !$0.endpoint.isLoopback }
+        for oldest in fromNetwork.dropLast(Self.maxPendingNetworkConnections) {
+            removePending(oldest)
+            oldest.cancel()
+        }
 
-        // Clean up old connection properly
+        newConnection.stateUpdateHandler = { [weak self] state in
+            debugLog("Connection state: \(state)")
+            switch state {
+            case .ready:
+                self?.onConnectionReady(newConnection)
+            case .failed(let error):
+                debugLog("Connection failed: \(error)")
+                self?.connectionEnded(newConnection)
+                newConnection.cancel()
+            case .cancelled:
+                debugLog("Connection cancelled")
+                self?.connectionEnded(newConnection)
+            default:
+                break
+            }
+        }
+        newConnection.start(queue: networkQueue)
+
+        networkQueue.asyncAfter(deadline: .now() + Self.admissionTimeout) { [weak self, weak newConnection] in
+            guard let self = self, let conn = newConnection, self.isPending(conn) else { return }
+            debugLog("Connection was never admitted — closing")
+            conn.cancel()
+        }
+    }
+
+    /// Switch to a new token (nil while Wi-Fi is closed) and drop every
+    /// network client let in with the old one. USB clients are untouched.
+    func revokeAuthToken(replacement: Data?) {
+        expectedAuthToken = replacement
+        networkQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pendingConnections.filter { !$0.endpoint.isLoopback }.forEach { $0.cancel() }
+            if let current = self.connection, !current.endpoint.isLoopback {
+                debugLog("Token reset — disconnecting the Wi-Fi client")
+                self.connectionEnded(current)
+                current.cancel()
+            }
+        }
+    }
+
+    private func connectionEnded(_ conn: NWConnection) {
+        removePending(conn)
+        guard connection === conn else { return }
+        isReceiving = false
+        connectionReady = false
+        connection = nil
+        onClientDisconnected?()
+    }
+
+    /// Make `conn` the streaming client, replacing the current one if any.
+    /// Runs on networkQueue once the peer is known to be a tablet that may
+    /// stream; `initialInput` is what was read from it while finding out.
+    private func admit(_ conn: NWConnection, deviceName: String? = nil, initialInput: Data = Data()) {
+        guard !isStopped, removePending(conn) else { return }
+
         if let oldConnection = connection {
-            isReceiving = false
+            debugLog("New client admitted — replacing the current one")
+            connectionEnded(oldConnection)
             oldConnection.cancel()
         }
 
@@ -384,31 +474,62 @@ class StreamingServer {
         clientDecodeLimitTable = nil
         clientSupportsDesktopGeometry = false
         clientIdentity = nil
-        handshakeDeviceName = nil
+        handshakeDeviceName = deviceName
         startupPrepared = false
         startupHeld = false
         waitingForSyncFrame = true
-        inputBuffer.removeAll(keepingCapacity: true)
-        connection = newConnection
+        inputBuffer = initialInput
         droppedFrames = 0
+        connection = conn
 
-        connection?.stateUpdateHandler = { [weak self] state in
-            debugLog("Connection state: \(state)")
-            switch state {
-            case .ready:
-                self?.onConnectionReady(newConnection)
-            case .failed(let error):
-                debugLog("Connection failed: \(error)")
-                self?.onClientDisconnected?()
-            case .cancelled:
-                debugLog("Connection cancelled")
-                self?.onClientDisconnected?()
-            default:
-                break
+        if let deviceName = deviceName {
+            onWirelessClientPaired?(deviceName)
+        }
+        beginExistingProtocol(on: conn)
+    }
+
+    /// A loopback peer is either the tablet's app, which announces itself as
+    /// soon as it connects, or its "is the Mac running?" probe, which waits
+    /// for a byte and hangs up. Only the first may take over a stream; a peer
+    /// that stays silent gets one only while nobody else is streaming.
+    private func awaitUSBClient(on conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            if let data = data, !data.isEmpty {
+                if self.connection === conn {
+                    // Admitted as a silent client in the meantime.
+                    self.inputBuffer.append(data)
+                    self.processInputBuffer(connection: conn)
+                } else {
+                    self.admit(conn, initialInput: data)
+                }
+            } else if isComplete || error != nil {
+                conn.cancel()
             }
         }
 
-        connection?.start(queue: networkQueue)
+        // What the probe waits for. Harmless to a slow client: the display
+        // config is sent again whenever it changes.
+        networkQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self, weak conn] in
+            guard let self = self, let conn = conn, self.isPending(conn) else { return }
+            conn.send(content: self.displayConfigMessage(), completion: .contentProcessed { _ in })
+        }
+        networkQueue.asyncAfter(deadline: .now() + Self.silentClientGrace) { [weak self, weak conn] in
+            guard let self = self, let conn = conn, self.isPending(conn), self.connection == nil else { return }
+            debugLog("USB client sent nothing — treating it as a legacy app")
+            self.admit(conn)
+        }
+    }
+
+    private func isPending(_ conn: NWConnection) -> Bool {
+        pendingConnections.contains { $0 === conn }
+    }
+
+    @discardableResult
+    private func removePending(_ conn: NWConnection) -> Bool {
+        guard let index = pendingConnections.firstIndex(where: { $0 === conn }) else { return false }
+        pendingConnections.remove(at: index)
+        return true
     }
 
     /// True when the client came in on one of the Mac's VPN tunnel addresses.
@@ -420,20 +541,21 @@ class StreamingServer {
     private func onConnectionReady(_ conn: NWConnection) {
         if conn.endpoint.isLoopback {
             debugLog("Client connected via loopback (USB) — skipping auth")
-            beginExistingProtocol(on: conn)
+            awaitUSBClient(on: conn)
             return
         }
-        guard let expected = expectedAuthToken else {
+        guard expectedAuthToken != nil else {
             debugLog("Rejecting non-loopback client: wireless mode not active")
             conn.cancel()
             return
         }
         debugLog("Client connected via \(Self.isOverVPN(conn) ? "VPN" : "LAN") — running auth handshake")
-        runAuthHandshake(connection: conn, expectedToken: expected)
+        runAuthHandshake(connection: conn)
     }
 
     private func beginExistingProtocol(on conn: NWConnection) {
-        startReceivingTouch()
+        startReceivingTouch(on: conn)
+        processInputBuffer(connection: conn)
 
         // Give new clients a short chance to opt in before the first frame.
         // Legacy clients send no capability message, so we continue shortly
@@ -479,7 +601,7 @@ class StreamingServer {
         onClientConnected?()
     }
 
-    private func runAuthHandshake(connection conn: NWConnection, expectedToken: Data) {
+    private func runAuthHandshake(connection conn: NWConnection) {
         // Read fixed prefix [magic 4][token 32][name_len 1] = 37 bytes.
         conn.receive(minimumIncompleteLength: HandshakeCodec.fixedPrefixLen,
                      maximumLength: HandshakeCodec.fixedPrefixLen) { [weak self] prefixData, _, _, error in
@@ -507,12 +629,10 @@ class StreamingServer {
             }) { full in
                 do {
                     let parsed = try HandshakeCodec.parseRequest(full)
-                    if WirelessAuth.validate(parsed.token, expected: expectedToken) {
+                    if let expected = self.expectedAuthToken, WirelessAuth.validate(parsed.token, expected: expected) {
                         debugLog("Wireless auth OK — device: \(parsed.deviceName)")
                         self.sendAuthResponse(conn, status: .ok, thenClose: false)
-                        self.handshakeDeviceName = parsed.deviceName
-                        self.onWirelessClientPaired?(parsed.deviceName)
-                        self.beginExistingProtocol(on: conn)
+                        self.admit(conn, deviceName: parsed.deviceName)
                     } else {
                         debugLog("Wireless auth rejected: token mismatch")
                         self.sendAuthResponse(conn, status: .invalidToken, thenClose: true)
@@ -659,17 +779,20 @@ class StreamingServer {
         sendDisplaySize()
     }
 
-    func sendDisplaySize() {
-        guard let connection = connection else { return }
-
+    private func displayConfigMessage() -> Data {
         let transform = rotation + (flipHorizontal ? 1000 : 0) + (flipVertical ? 2000 : 0)
         var data = Data()
         data.append(WireMessage.displayConfig)
         data.append(contentsOf: withUnsafeBytes(of: Int32(displayWidth).bigEndian) { Data($0) })
         data.append(contentsOf: withUnsafeBytes(of: Int32(displayHeight).bigEndian) { Data($0) })
         data.append(contentsOf: withUnsafeBytes(of: Int32(transform).bigEndian) { Data($0) })
+        return data
+    }
 
-        connection.send(content: data, completion: .contentProcessed { _ in })
+    func sendDisplaySize() {
+        guard let connection = connection else { return }
+
+        connection.send(content: displayConfigMessage(), completion: .contentProcessed { _ in })
         debugLog("Sent display config: \(displayWidth)x\(displayHeight) @ \(rotation)°, h=\(flipHorizontal), v=\(flipVertical)")
         sendDesktopGeometry()
     }
@@ -687,32 +810,30 @@ class StreamingServer {
         debugLog("Sent desktop geometry: \(desktopWidth)x\(desktopHeight)")
     }
 
-    private func startReceivingTouch() {
-        guard !isReceiving else {
-            debugLog("Already receiving touch events")
-            return
-        }
+    private func startReceivingTouch(on conn: NWConnection) {
         isReceiving = true
         debugLog("Starting input receive loop... (touch=\(touchEnabled ? "on" : "off"))")
 
         // Use loop-based pattern instead of recursion to prevent stack overflow
         receiveQueue.async { [weak self] in
-            self?.touchReceiveLoop()
+            self?.touchReceiveLoop(on: conn)
         }
     }
 
-    private func touchReceiveLoop() {
-        guard let connection = connection, isReceiving, !isStopped else {
-            isReceiving = false
-            return
-        }
+    /// Bound to one client: once another replaces it, the loop ends without
+    /// touching the new client's state.
+    private func touchReceiveLoop(on connection: NWConnection) {
+        guard self.connection === connection, isReceiving, !isStopped else { return }
 
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] data, _, isComplete, error in
-            guard let self = self, self.isReceiving, !self.isStopped else { return }
+            guard let self = self, self.connection === connection, self.isReceiving, !self.isStopped else { return }
 
             if error != nil || isComplete {
+                // The tablet hung up. Cancelling reports it now instead of
+                // whenever the next frame fails to send.
                 self.isReceiving = false
                 self.inputBuffer.removeAll(keepingCapacity: true)
+                connection.cancel()
                 return
             }
 
@@ -722,7 +843,7 @@ class StreamingServer {
             }
 
             self.receiveQueue.async {
-                self.touchReceiveLoop()
+                self.touchReceiveLoop(on: connection)
             }
         }
     }
@@ -1062,5 +1183,12 @@ class StreamingServer {
         listener?.cancel()
         connection = nil
         listener = nil
+        networkQueue.async { [self] in
+            pendingConnections.forEach { $0.cancel() }
+            pendingConnections.removeAll()
+            // One that was being admitted while stop() ran.
+            connection?.cancel()
+            connection = nil
+        }
     }
 }
