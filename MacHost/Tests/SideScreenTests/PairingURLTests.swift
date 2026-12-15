@@ -29,3 +29,21 @@ final class PairingURLTests: XCTestCase {
         XCTAssertTrue(url.contains("name=Dat%27s%20MacBook") || url.contains("name=Dat's%20MacBook"))
     }
 }
+
+extension PairingURLTests {
+    func testNoAltParameterWithoutExtraAddresses() {
+        let url = PairingURL.build(host: "1.2.3.4", port: 9, token: Data(repeating: 0, count: 32), name: "x")
+        XCTAssertFalse(url.contains("alt="))
+    }
+
+    func testVPNAddressesTravelInAltAndLeaveTheRestAlone() {
+        let token = Data(repeating: 0, count: 32)
+        let plain = PairingURL.build(host: "192.168.0.95", port: 54321, token: token, name: "Mac")
+        let url = PairingURL.build(host: "192.168.0.95", port: 54321, token: token, name: "Mac",
+                                   altHosts: ["100.79.145.96", "10.8.0.2"])
+        // An older tablet app reads only what was there before.
+        XCTAssertEqual(url, plain + "&alt=100.79.145.96,10.8.0.2")
+        XCTAssertEqual(URLComponents(string: url)?.queryItems?.first { $0.name == "alt" }?.value,
+                       "100.79.145.96,10.8.0.2")
+    }
+}
