@@ -145,6 +145,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settings.adbInstalled = StatusDetector.adbInstalled()
         settings.wifiConnected = StatusDetector.wifiReachable()
         settings.listeningAddress = LANAddressResolver.primaryIPv4()
+        let policy = connectionPolicy()
+        applyWiFiAccess(policy)
 
         // "Displays have separate Spaces" off → any fullscreen app blanks the
         // virtual display (#50). Nothing we can do about it from capture side;
@@ -181,12 +183,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.settings.adbReverseConfigured = reverseOK
 
                 // Self-healing USB bridge (level-triggered, not edge-triggered):
-                // whenever we are in USB mode with the server running and a
+                // whenever USB is in use with the server running and a
                 // device present but adb reverse missing, (re)establish it.
                 // Covers replug, adb-server restart, etc. The server lifecycle
                 // is NOT tied to device events — it stays up and the tablet
                 // reconnects via its own connect button.
-                if self.settings.connectionMode == .usb
+                if policy.usesUSB
                     && isConnected
                     && self.settings.isRunning
                     && !reverseOK {
@@ -195,6 +197,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    private func connectionPolicy() -> ConnectionPolicy {
+        ConnectionPolicy(
+            mode: settings.connectionMode,
+            fallbackEnabled: settings.wifiWithoutMonitor,
+            hasMonitor: MonitorDetector.hasMonitor()
+        )
+    }
+
+    /// Open or close Wi-Fi on the running server. Nothing restarts, and a
+    /// tablet that is already streaming stays: closing only stops new ones.
+    @MainActor
+    private func applyWiFiAccess(_ policy: ConnectionPolicy) {
+        let open = settings.isRunning && policy.fallbackActive
+        if settings.wifiFallbackOpen != open { settings.wifiFallbackOpen = open }
+
+        guard settings.isRunning, let server = streamingServer,
+              (server.expectedAuthToken != nil) != policy.acceptsWiFi else { return }
+        server.expectedAuthToken = policy.acceptsWiFi ? WirelessAuth.loadOrCreate() : nil
+        debugLog(policy.acceptsWiFi
+            ? "No monitor connected — accepting paired tablets over Wi-Fi"
+            : "Wi-Fi closed to new connections")
+    }
+
+    /// A reset has to lock out the old token now, not at the next start.
+    private func resetWirelessToken() {
+        let token = WirelessAuth.reset()
+        // The disconnect below must not put the tablet back on the paired list.
+        currentWirelessDevice = nil
+        settings.currentWirelessDevice = nil
+        guard let server = streamingServer else { return }
+        server.revokeAuthToken(replacement: server.expectedAuthToken == nil ? nil : token)
     }
 
     @MainActor
@@ -381,6 +416,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func setupSettingsWindow() {
         settingsWindow = SettingsWindowController(settings: settings)
+
+        settings.onResetToken = { [weak self] in self?.resetWirelessToken() }
 
         settings.onToggleServer = { [weak self] in
             guard let self else { return }
@@ -579,10 +616,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 settings.displayCreated = true
             }
 
-            // Run ADB setup (USB only) and display init wait in parallel.
-            // For wireless mode, skip ADB entirely — the auth handshake gates LAN connections instead.
+            let policy = connectionPolicy()
+
+            // Run ADB setup (when USB is in use) and display init wait in parallel.
+            // For wireless alone, skip ADB entirely — the auth handshake gates LAN connections instead.
             await withTaskGroup(of: Void.self) { group in
-                if settings.connectionMode == .usb {
+                if policy.usesUSB {
                     group.addTask { await self.setupADBReverse() }
                 } else {
                     debugLog("Wireless mode: skipping ADB setup")
@@ -596,16 +635,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Setup server
             streamingServer = StreamingServer(port: settings.port)
             streamingServer?.touchEnabled = settings.touchEnabled
-            if settings.connectionMode == .wireless {
+            if policy.acceptsWiFi {
                 streamingServer?.expectedAuthToken = WirelessAuth.loadOrCreate()
+            }
+            if policy.offersPairing {
                 configurePairingCode(on: streamingServer)
-                streamingServer?.onWirelessClientPaired = { [weak self] deviceName in
-                    guard let self = self else { return }
-                    Task { @MainActor in
-                        self.currentWirelessDevice = deviceName
-                        self.settings.currentWirelessDevice = deviceName
-                        self.pairedDeviceStore.upsert(name: deviceName, lastConnected: Date())
-                    }
+            }
+            // Always set: Wi-Fi can open later, when the monitor goes away.
+            streamingServer?.onWirelessClientPaired = { [weak self] deviceName in
+                guard let self = self else { return }
+                Task { @MainActor in
+                    self.currentWirelessDevice = deviceName
+                    self.settings.currentWirelessDevice = deviceName
+                    self.pairedDeviceStore.upsert(name: deviceName, lastConnected: Date())
                 }
             }
             configureDisplayGeometry(on: streamingServer, for: manager)
@@ -906,6 +948,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         currentWirelessDevice = nil
 
         settings.isRunning = false
+        settings.wifiFallbackOpen = false
         settings.displayCreated = false
         settings.clientConnected = false
         settings.currentWirelessDevice = nil
