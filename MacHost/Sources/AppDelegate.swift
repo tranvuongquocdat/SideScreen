@@ -971,14 +971,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard let displayID = virtualDisplayManager?.displayID else { return }
         let bounds = CGDisplayBounds(displayID)
+        let contentRect = screenCapture?.normalizedContentRect ?? TouchCoordinateMapper.fullFrame
 
-        let p1 = CGPoint(
-            x: bounds.origin.x + CGFloat(x) * bounds.width,
-            y: bounds.origin.y + CGFloat(y) * bounds.height
+        let p1 = TouchCoordinateMapper.mapToDisplay(
+            normalizedX: x,
+            normalizedY: y,
+            contentRect: contentRect,
+            displayBounds: bounds
         )
-        let p2 = CGPoint(
-            x: bounds.origin.x + CGFloat(x2) * bounds.width,
-            y: bounds.origin.y + CGFloat(y2) * bounds.height
+        let p2 = TouchCoordinateMapper.mapToDisplay(
+            normalizedX: x2,
+            normalizedY: y2,
+            contentRect: contentRect,
+            displayBounds: bounds
         )
 
         if pointerCount >= 2 {

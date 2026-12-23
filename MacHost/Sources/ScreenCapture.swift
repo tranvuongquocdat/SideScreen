@@ -39,6 +39,7 @@ class ScreenCapture {
         var lastFrameTime: DispatchTime?
         var hasReceivedFirstFrame = false
         var fallbackActive = false
+        var normalizedContentRect: CGRect = TouchCoordinateMapper.fullFrame
     }
 
     private struct KeyframeRequestState {
@@ -131,6 +132,10 @@ class ScreenCapture {
     var displayHeight: Int {
         guard let id = virtualDisplayID else { return display?.height ?? 0 }
         return ScreenCapture.physicalSize(for: id).height
+    }
+
+    var normalizedContentRect: CGRect {
+        stateLock.withLock { $0.normalizedContentRect }
     }
 
     /// Codec for the current encode session. Switching restarts the stream.
@@ -405,6 +410,8 @@ class ScreenCapture {
             }
 
             if let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                let rect = self.activeContentRect(for: sampleBuffer, imageBuffer: imageBuffer)
+                self.stateLock.withLock { $0.normalizedContentRect = rect }
                 self.lastPixelBuffer = imageBuffer
                 OSAtomicIncrement32(&self.pendingEncodes)
                 queue.async {
@@ -459,6 +466,7 @@ class ScreenCapture {
         stateLock.withLock { state in
             state.lastFrameTime = nil
             state.hasReceivedFirstFrame = false
+            state.normalizedContentRect = TouchCoordinateMapper.fullFrame
         }
 
         configureFrameHandler(label: "initial")
@@ -711,6 +719,13 @@ class ScreenCapture {
 
                 guard cvReturn == kCVReturnSuccess, let pb = unmanagedPB?.takeRetainedValue() else { return }
 
+                let bufferSize = CGSize(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
+                let contentRect = TouchCoordinateMapper.aspectFitContentRect(
+                    sourceSize: CGDisplayBounds(displayID).size,
+                    frameSize: bufferSize
+                )
+                self.stateLock.withLock { $0.normalizedContentRect = contentRect }
+
                 // Use CMClock for accurate timestamps instead of raw Mach time
                 let pts = CMClockGetTime(CMClockGetHostTimeClock())
                 self.encoder?.encode(pixelBuffer: pb, presentationTimeStamp: pts)
@@ -825,9 +840,36 @@ class ScreenCapture {
             state.lastFrameTime = nil
             state.hasReceivedFirstFrame = false
             state.fallbackActive = false
+            state.normalizedContentRect = TouchCoordinateMapper.fullFrame
         }
         restartAttempted = false
         unregisterWakeObservers()
+    }
+
+    private func activeContentRect(for sampleBuffer: CMSampleBuffer, imageBuffer: CVPixelBuffer) -> CGRect {
+        let bufferSize = CGSize(
+            width: CVPixelBufferGetWidth(imageBuffer),
+            height: CVPixelBufferGetHeight(imageBuffer)
+        )
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let first = attachments.first,
+           let rectDict = first[.contentRect] as? NSDictionary,
+           let parsed = CGRect(dictionaryRepresentation: rectDict as CFDictionary),
+           let scale = first[.scaleFactor] as? NSNumber,
+           let normalized = TouchCoordinateMapper.normalizedContentRect(
+               contentRect: parsed,
+               scaleFactor: CGFloat(scale.doubleValue),
+               bufferSize: bufferSize
+           ) {
+            return normalized
+        }
+        guard let displayID = virtualDisplayID else {
+            return TouchCoordinateMapper.fullFrame
+        }
+        return TouchCoordinateMapper.aspectFitContentRect(
+            sourceSize: CGDisplayBounds(displayID).size,
+            frameSize: bufferSize
+        )
     }
 }
 
