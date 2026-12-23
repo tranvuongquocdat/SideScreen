@@ -348,7 +348,12 @@ class ScreenCapture {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        // Half the refresh period, not the full one. SCStream hands a frame over
+        // a fraction of a millisecond after the interval it was asked for, so an
+        // interval equal to the period skips every frame that lands late: a
+        // 120 Hz virtual display was captured at ~98 fps. Delivery stays capped
+        // at one frame per refresh of the display.
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps * 2))
         // Video-range (16-235) rather than full-range (0-255). VideoToolbox
         // derives the bitstream's VUI full_range_flag from the pixel format,
         // and several Android vendor display paths (Xiaomi/HyperOS among
@@ -358,7 +363,11 @@ class ScreenCapture {
         // default, so it renders identically everywhere.
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.showsCursor = true
-        config.queueDepth = 4
+        // We hold the latest surface (lastPixelBuffer, for idle replay) and up to
+        // two more in the encoder (pendingEncodes). With 4 surfaces SCStream often
+        // had none free: it dropped frames and the ones it did deliver had aged
+        // ~37 ms. 6 leaves it room; at 120 Hz frame age falls to ~12 ms.
+        config.queueDepth = 6
         config.capturesAudio = false
         config.backgroundColor = .clear
         config.scalesToFit = false
