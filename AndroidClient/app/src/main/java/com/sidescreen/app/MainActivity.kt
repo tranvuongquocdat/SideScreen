@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.Display
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -85,6 +86,9 @@ class MainActivity : AppCompatActivity() {
 
     // Input prediction for low-latency gaming
     private val inputPredictor = InputPredictor()
+
+    /** Restored into WindowManager attrs on disconnect (null = not overridden). */
+    private var savedDisplayModeId: Int? = null
 
     // Checklist status handler
     private val checklistHandler = Handler(Looper.getMainLooper())
@@ -1146,13 +1150,7 @@ class MainActivity : AppCompatActivity() {
                 "res=${displayWidth}x$displayHeight, texture=$useTextureView",
         )
         try {
-            val displayObj =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    display
-                } else {
-                    @Suppress("DEPRECATION")
-                    windowManager.defaultDisplay
-                }
+            val displayObj = activityDisplay()
             val mime =
                 if (demoActive || streamClient?.streamCodecIsHevc == false) {
                     MediaFormat.MIMETYPE_VIDEO_AVC
@@ -1218,6 +1216,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * Request the panel's highest-refresh mode at the current resolution while
+     * streaming, and restore the previous window preference on disconnect. A panel
+     * at 60Hz shows only half the frames of a 120fps stream. The request is made even
+     * when the panel is already at that mode, because without one the system may lower
+     * the rate later. It still can: a OnePlus Pad 3 on OxygenOS was seen dropping to
+     * 50Hz about 3s after the last touch in spite of the request.
+     */
+    private fun applyHighRefreshMode(connected: Boolean) {
+        val lp = window.attributes
+        if (connected) {
+            val currentDisplay = activityDisplay() ?: return
+            val best = HighRefreshMode.pick(currentDisplay)
+            if (savedDisplayModeId == null) savedDisplayModeId = lp.preferredDisplayModeId
+            mainDiag(
+                "High-refresh mode: ${currentDisplay.refreshRate}Hz, " +
+                    "requesting ${best.refreshRate}Hz (mode ${best.id})",
+            )
+            lp.preferredDisplayModeId = best.id
+        } else {
+            lp.preferredDisplayModeId = savedDisplayModeId ?: return
+            savedDisplayModeId = null
+        }
+        window.attributes = lp
+    }
+
+    /** Activity.getDisplay() only exists on API 30+. */
+    private fun activityDisplay(): Display? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
+
+    /**
      * Wire up all StreamClient callbacks. Used by both USB connect() and wireless connectWireless().
      */
     private fun setupStreamClientCallbacks() {
@@ -1244,6 +1277,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 isConnected = connected
                 reviewPrompter.onConnectionChanged(connected)
+                applyHighRefreshMode(connected)
                 if (connected) {
                     updateStatus("Connected - Streaming active")
                 } else {
@@ -1515,6 +1549,7 @@ class MainActivity : AppCompatActivity() {
                         // Update connection state flag
                         isConnected = connected
                         reviewPrompter.onConnectionChanged(connected)
+                        applyHighRefreshMode(connected)
 
                         if (connected) {
                             updateStatus("Connected - Streaming active")

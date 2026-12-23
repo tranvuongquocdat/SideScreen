@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Android: streams ask for the tablet's fastest refresh rate.** The app never asked for one, so a 120 or 144 Hz tablet could show a 120 fps stream at 60 Hz or less. It now asks for the fastest rate at the current resolution while streaming, over USB and Wi-Fi, and goes back to the previous preference on disconnect. The system can still overrule that: a OnePlus Pad 3 on OxygenOS was seen dropping to 50 Hz about 3 seconds after the last touch.
+
 ### Changed
 - **License: GPL-3.0.** From here on Side Screen is released under the GNU General Public License v3.0. Versions up to and including 1.3.0 stay under the MIT License.
 
