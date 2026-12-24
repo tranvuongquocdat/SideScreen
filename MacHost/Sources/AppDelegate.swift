@@ -914,6 +914,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func stopServer() {
+        focusRestorer.cancel()
         tearDownServerResources(saveDisplayPosition: true)
         syncCurrentProfile()
         activeProfileKey = nil
@@ -949,6 +950,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Where the cursor was before the current touch, for Restore Pointer Position.
     private var cursorHome: CGPoint?
+
+    // Remembers the focused window, for Restore Keyboard Focus.
+    private let focusRestorer = FocusRestorer()
 
     // Momentum scrolling
     private var momentumTimer: Timer?
@@ -1015,6 +1019,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Kept when a touch interrupts momentum, which has not restored yet.
         if settings.restoreCursorPosition, cursorHome == nil {
             cursorHome = CGEvent(source: nil)?.location
+        }
+        if settings.restoreKeyboardFocus {
+            if let bounds = tabletBounds { focusRestorer.touchBegan(tabletBounds: bounds) }
+        } else {
+            focusRestorer.cancel()
         }
 
         // Move cursor to touch position (absolute)
@@ -1136,6 +1145,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Momentum scroll events carry the touch point and would pull the
         // cursor back; it restores once momentum stops.
         if momentumTimer == nil { restoreCursor() }
+        restoreFocus()
     }
 
     // MARK: - 2-Finger Gestures
@@ -1193,6 +1203,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             touchStartPosition = .zero
             touchLastPosition = .zero
             restoreCursor()
+            restoreFocus()
 
         default:
             break
@@ -1205,6 +1216,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let home = cursorHome else { return }
         cursorHome = nil
         moveCursor(to: home)
+    }
+
+    private var tabletBounds: CGRect? {
+        virtualDisplayManager?.displayID.map { CGDisplayBounds($0) }
+    }
+
+    private func restoreFocus() {
+        guard settings.restoreKeyboardFocus, let bounds = tabletBounds else { return }
+        focusRestorer.touchEnded(tabletBounds: bounds)
     }
 
     private func moveCursor(to point: CGPoint) {

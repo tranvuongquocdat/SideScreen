@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Mac: Restore Pointer Position.** A new option under General → Touch Control moves the mouse pointer back to where it was once a touch ends, so tapping the tablet no longer leaves the pointer there. After a flick it waits for momentum scrolling to stop. Off by default.
+- **Mac: Restore Keyboard Focus.** A second option there returns keyboard focus to the window you were using on the Mac shortly after a touch, so you can keep typing. It waits for a possible double tap and for open menus to close, and leaves focus alone if you have picked another window meanwhile. Off by default.
 
 ### Changed
 - **License: GPL-3.0.** From here on Side Screen is released under the GNU General Public License v3.0. Versions up to and including 1.3.0 stay under the MIT License.

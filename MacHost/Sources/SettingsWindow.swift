@@ -1178,6 +1178,20 @@ struct SettingsView: View {
                 }
                 .disabled(!settings.touchEnabled)
 
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Restore Keyboard Focus")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("Keep typing in the window you were using after each touch")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $settings.restoreKeyboardFocus)
+                        .labelsHidden()
+                }
+                .disabled(!settings.touchEnabled)
+
                 if !settings.touchEnabled {
                     Text("Touch input is disabled — tablet is display-only")
                         .font(.system(size: 10))
@@ -1777,6 +1791,9 @@ class DisplaySettings: ObservableObject {
     @Published var restoreCursorPosition: Bool {
         didSet { save("restoreCursorPosition", restoreCursorPosition) }
     }
+    @Published var restoreKeyboardFocus: Bool {
+        didSet { save("restoreKeyboardFocus", restoreKeyboardFocus) }
+    }
     @Published var connectionMode: ConnectionMode {
         didSet { save("connectionMode", connectionMode.rawValue) }
     }
@@ -1834,6 +1851,7 @@ class DisplaySettings: ObservableObject {
         self.customHeight = defaults.object(forKey: keyPrefix + "customHeight") as? Int ?? 1200
         self.touchEnabled = defaults.object(forKey: keyPrefix + "touchEnabled") as? Bool ?? true
         self.restoreCursorPosition = defaults.object(forKey: keyPrefix + "restoreCursorPosition") as? Bool ?? false
+        self.restoreKeyboardFocus = defaults.object(forKey: keyPrefix + "restoreKeyboardFocus") as? Bool ?? false
         let modeRaw = defaults.string(forKey: keyPrefix + "connectionMode") ?? ConnectionMode.usb.rawValue
         self.connectionMode = ConnectionMode(rawValue: modeRaw) ?? .usb
         self.autoStartStreamingOnLaunch = defaults.object(forKey: keyPrefix + "autoStartStreamingOnLaunch") as? Bool ?? false
@@ -1944,7 +1962,7 @@ class DisplaySettings: ObservableObject {
     func resetToDefaults() {
         let keys = ["resolution", "refreshRate", "hiDPI", "bitrate", "quality",
                     "gamingBoost", "port", "rotation", "flipHorizontal", "flipVertical", "showAllResolutions",
-                    "customWidth", "customHeight", "touchEnabled", "restoreCursorPosition", "autoStartStreamingOnLaunch", "startupMode"]
+                    "customWidth", "customHeight", "touchEnabled", "restoreCursorPosition", "restoreKeyboardFocus", "autoStartStreamingOnLaunch", "startupMode"]
         for key in keys {
             defaults.removeObject(forKey: keyPrefix + key)
         }
@@ -1964,6 +1982,7 @@ class DisplaySettings: ObservableObject {
         customHeight = 1200
         touchEnabled = true
         restoreCursorPosition = false
+        restoreKeyboardFocus = false
         autoStartStreamingOnLaunch = false
         startupMode = .usb
 
